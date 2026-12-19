@@ -14,6 +14,8 @@ A native static AOT (ahead-of-time) C recompilation and touch port of Westwood S
 
 Runs at up to 120 Hz ProMotion with hardware-accelerated Metal/SDL2 graphics, 1280×960 in-battle rendering, widescreen support, virtual on-screen keyboard support, and a complete retro-modern tactical touch HUD.
 
+> **想了解底层原理、x86 如何运行在 ARM64 iPad 上、以及从零到精通的开发指南？请看 [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)。**
+
 > **公开仓库仅包含原创移植源码、构建脚本与工具**：不包含任何 EA 游戏资源（`ra2-files/`）和由游戏可执行文件反编译/重编译生成的 C 代码（`recomp/gen_game/`、`recomp/gen_yr/`）。详见下方「合法说明」。
 
 ---
@@ -164,6 +166,7 @@ The recompiled C code is **not included in this public repository** because it i
    python3 setup.py --lift
    ```
    You can also run the pipeline directly with `python3 tools/run_lift.py --target game --all` and `--target gamemd --all`.
+   The lifting driver reads an analysis catalog from `work/yr/functions.json` (and `work/game/functions.json`), `rtti_seeds.json` and `run_seeds.json`. These analysis files are not included in the public repository; generate them first from your own game files with `tools/disasm/disasm32.py` and `tools/cpp/rtti.py` (see [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) for the full pipeline).
 
 ---
 
