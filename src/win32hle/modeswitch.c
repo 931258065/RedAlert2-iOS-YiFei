@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <limits.h>
 #include <math.h>
@@ -75,34 +76,297 @@ static const char *mode_label(const char *id) {
     return "共和国之辉";
 }
 
+/* ------------------------------------------------------- mode mix merging */
+/*
+ * YR looks rule files up in expandmd01.mix before expandmd97/02, so simply
+ * replacing expandmd97 with a mode package leaves the base YR rulesmd in
+ * charge (the version switch looked like a no-op). expandmd01 also holds
+ * shared UI/palette/map files that must stay available. At launch we merge
+ * the selected mode package over a copy of expandmd01 and point the override
+ * at that cached merged archive: the mode's rulesmd/artmd and custom assets
+ * win, while everything else from expandmd01 remains.
+ */
+
+#define MODE_LOCALDB_ID 0x366e051fu
+
+typedef struct {
+    uint32_t id;
+    uint8_t *data;
+    uint32_t size;
+} ModeMixEntry;
+
+typedef struct {
+    uint32_t flags;
+    uint16_t count;
+    ModeMixEntry *entries;
+} ModeMix;
+
+static uint32_t mix_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t mix_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static void mix_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void mix_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+static uint8_t *mode_read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 10 || sz > 200 * 1024 * 1024L) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return NULL; }
+    *out_len = got;
+    return buf;
+}
+
+static int mode_mix_parse(uint8_t *raw, size_t len, ModeMix *m) {
+    memset(m, 0, sizeof *m);
+    if (len < 10) return 0;
+    m->flags = mix_rd32(raw);
+    m->count = mix_rd16(raw + 4);
+    size_t hdr = 10u + (size_t)m->count * 12u;
+    if (hdr > len) return 0;
+    m->entries = (ModeMixEntry *)calloc(m->count ? m->count : 1, sizeof *m->entries);
+    if (!m->entries) return 0;
+    for (int i = 0; i < (int)m->count; i++) {
+        const uint8_t *e = raw + 10 + i * 12;
+        uint32_t id = mix_rd32(e), off = mix_rd32(e + 4), size = mix_rd32(e + 8);
+        if ((uint64_t)hdr + off + size > (uint64_t)len) {
+            free(m->entries);
+            m->entries = NULL;
+            m->count = 0;
+            return 0;
+        }
+        m->entries[i].id = id;
+        m->entries[i].data = raw + hdr + off;
+        m->entries[i].size = size;
+    }
+    return 1;
+}
+
+static int mode_db_has_name(const uint8_t *names, size_t len, const char *nm, size_t nmlen) {
+    size_t p = 0;
+    while (p < len) {
+        const char *cur = (const char *)names + p;
+        size_t l = strnlen(cur, len - p);
+        if (l >= len - p) break;
+        if (l == nmlen && strncasecmp(cur, nm, nmlen) == 0) return 1;
+        p += l + 1;
+    }
+    return 0;
+}
+
+/* Merge the file-name lists of two local mix databases so the merged archive
+ * keeps both base and mode names discoverable. */
+static uint8_t *mode_merge_localdb(const uint8_t *base, uint32_t blen,
+                                   const uint8_t *add, uint32_t alen, uint32_t *out_len) {
+    if (!base || blen < 52 || !add || alen <= 52) return NULL;
+    size_t nbase = blen - 52;
+    size_t nadd = alen - 52;
+    size_t cap = 52 + nbase + nadd + 1;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) return NULL;
+    memcpy(out, base, 52);
+    memcpy(out + 52, base + 52, nbase);
+    size_t used = nbase;
+    if (used == 0 || out[52 + used - 1] != 0) out[52 + used++] = 0;
+    uint32_t count = mix_rd32(base + 48);
+    size_t p = 0;
+    while (p < nadd) {
+        const uint8_t *nm = add + 52 + p;
+        size_t l = strnlen((const char *)nm, nadd - p);
+        if (l >= nadd - p) break;
+        if (l > 0 && !(l == strlen("local mix database.dat") &&
+                       strncasecmp((const char *)nm, "local mix database.dat", l) == 0) &&
+            !mode_db_has_name(out + 52, used, (const char *)nm, l)) {
+            if (52 + used + l + 1 > cap) break;
+            memcpy(out + 52 + used, nm, l);
+            used += l;
+            out[52 + used++] = 0;
+            count++;
+        }
+        p += l + 1;
+    }
+    mix_wr32(out + 32, (uint32_t)(52 + used));
+    mix_wr32(out + 48, count);
+    *out_len = (uint32_t)(52 + used);
+    return out;
+}
+
+static int mode_build_merged(const char *base_path, const char *mode_path, const char *out_path) {
+    size_t blen = 0, mlen = 0;
+    uint8_t *braw = mode_read_file(base_path, &blen);
+    uint8_t *mraw = mode_read_file(mode_path, &mlen);
+    int ok = 0;
+    ModeMix base, mode;
+    memset(&base, 0, sizeof base);
+    memset(&mode, 0, sizeof mode);
+    ModeMixEntry *ents = NULL;
+    uint8_t *ldb = NULL;
+    uint8_t *out = NULL;
+    const uint8_t *bldb = NULL, *mldb = NULL;
+    uint32_t bldb_sz = 0, mldb_sz = 0;
+    if (!braw || !mraw) goto done;
+    if (!mode_mix_parse(braw, blen, &base) || !mode_mix_parse(mraw, mlen, &mode)) goto done;
+
+    int cap = (int)base.count + (int)mode.count + 4;
+    ents = (ModeMixEntry *)calloc((size_t)cap, sizeof *ents);
+    if (!ents) goto done;
+    int n = 0;
+    for (int i = 0; i < (int)base.count; i++) {
+        ents[n++] = base.entries[i];
+        if (base.entries[i].id == MODE_LOCALDB_ID) {
+            bldb = base.entries[i].data;
+            bldb_sz = base.entries[i].size;
+        }
+    }
+    for (int i = 0; i < (int)mode.count; i++) {
+        ModeMixEntry me = mode.entries[i];
+        if (me.id == MODE_LOCALDB_ID) { mldb = me.data; mldb_sz = me.size; continue; }
+        int found = -1;
+        for (int k = 0; k < n; k++)
+            if (ents[k].id == me.id) { found = k; break; }
+        if (found >= 0) ents[found] = me;
+        else if (n < cap) ents[n++] = me;
+    }
+    uint32_t ldb_sz = 0;
+    if (mldb && bldb) ldb = mode_merge_localdb(bldb, bldb_sz, mldb, mldb_sz, &ldb_sz);
+    else if (mldb) { ldb = (uint8_t *)mldb; ldb_sz = mldb_sz; }
+    if (ldb) {
+        int found = -1;
+        for (int k = 0; k < n; k++)
+            if (ents[k].id == MODE_LOCALDB_ID) { found = k; break; }
+        if (found >= 0) { ents[found].data = ldb; ents[found].size = ldb_sz; }
+        else if (n < cap) {
+            ents[n].id = MODE_LOCALDB_ID;
+            ents[n].data = ldb;
+            ents[n].size = ldb_sz;
+            n++;
+        }
+    }
+    if (n > 0xffff) goto done;
+    size_t hdr = 10u + (size_t)n * 12u;
+    uint64_t body64 = 0;
+    for (int k = 0; k < n; k++) body64 += ents[k].size;
+    if (body64 > 0x7fffffffu) goto done;
+    size_t total = hdr + (size_t)body64;
+    out = (uint8_t *)malloc(total);
+    if (!out) goto done;
+    mix_wr32(out, base.flags);
+    mix_wr16(out + 4, (uint16_t)n);
+    mix_wr32(out + 6, (uint32_t)body64);
+    size_t off = 0;
+    for (int k = 0; k < n; k++) {
+        uint8_t *e = out + 10 + k * 12;
+        mix_wr32(e, ents[k].id);
+        mix_wr32(e + 4, (uint32_t)off);
+        mix_wr32(e + 8, ents[k].size);
+        if (ents[k].size) memcpy(out + hdr + off, ents[k].data, ents[k].size);
+        off += ents[k].size;
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) goto done;
+    size_t wr = fwrite(out, 1, total, f);
+    int cerr = fclose(f);
+    if (wr != total || cerr != 0) { unlink(tmp); goto done; }
+    if (rename(tmp, out_path) != 0) { unlink(tmp); goto done; }
+    ok = 1;
+done:
+    if (ldb && ldb != mldb) free(ldb);
+    free(out);
+    free(ents);
+    free(base.entries);
+    free(mode.entries);
+    free(braw);
+    free(mraw);
+    return ok;
+}
+
+static void mode_cache_paths(const char *id, char *cache, size_t nc, char *stamp, size_t ns) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    const char *home = getenv("HOME");
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/Documents", home ? home : ".");
+#else
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", (tmp && *tmp) ? tmp : "/tmp");
+    size_t dl = strlen(dir);
+    while (dl > 1 && dir[dl - 1] == '/') dir[--dl] = 0;
+#endif
+    snprintf(cache, nc, "%s/ra2_mode_%s_merged.mix", dir, id);
+    snprintf(stamp, ns, "%s/ra2_mode_%s_merged.stamp", dir, id);
+}
+
+static int mode_merged_ready(const char *base_path, const char *mode_path,
+                             const char *cache, const char *stamp) {
+    struct stat sb, sm, sc;
+    if (stat(base_path, &sb) != 0 || stat(mode_path, &sm) != 0 || stat(cache, &sc) != 0) return 0;
+    FILE *f = fopen(stamp, "r");
+    if (!f) return 0;
+    char ver[32] = {0};
+    long long bs = 0, bm = 0, ms = 0, mm = 0;
+    int got = fscanf(f, "%31s %lld %lld %lld %lld", ver, &bs, &bm, &ms, &mm);
+    fclose(f);
+    if (got != 5 || strcmp(ver, "mergev3") != 0) return 0;
+    return (long long)sb.st_size == bs && (long long)sb.st_mtime == bm &&
+           (long long)sm.st_size == ms && (long long)sm.st_mtime == mm;
+}
+
+static void mode_write_stamp(const char *base_path, const char *mode_path, const char *stamp) {
+    struct stat sb, sm;
+    if (stat(base_path, &sb) != 0 || stat(mode_path, &sm) != 0) return;
+    FILE *f = fopen(stamp, "w");
+    if (!f) return;
+    fprintf(f, "mergev3 %lld %lld %lld %lld\n",
+            (long long)sb.st_size, (long long)sb.st_mtime,
+            (long long)sm.st_size, (long long)sm.st_mtime);
+    fclose(f);
+}
+
 void hle_mode_apply_overrides(const char *game_root) {
     char id[32];
     hle_mode_read(id, sizeof id);
-    char path[PATH_MAX];
 
     hle_file_override_clear();
 
-    /* expandmd97.mix: the selected mode's rule package; ZDYT uses expandmd02.mix
-     * instead, so hide the bundle's GH expandmd97. */
-    if (!strcmp(id, "ZDYT")) {
-        hle_file_override_set("expandmd97.mix", NULL);
-    } else {
-        snprintf(path, sizeof path, "%s/mode_%s.mix", game_root, id);
-        if (access(path, R_OK) == 0) hle_file_override_set("expandmd97.mix", path);
-    }
+    /* Hide the legacy GH package and ZDYT alias; mode data now goes through
+     * the merged expandmd01 so it is not shadowed by the base YR rules. */
+    hle_file_override_set("expandmd97.mix", NULL);
+    hle_file_override_set("expandmd02.mix", NULL);
 
-    /* expandmd02.mix: only 防守模式1 uses it. */
-    if (!strcmp(id, "ZDYT")) {
-        snprintf(path, sizeof path, "%s/mode_ZDYT.mix", game_root);
-        if (access(path, R_OK) == 0) hle_file_override_set("expandmd02.mix", path);
-    } else {
-        hle_file_override_set("expandmd02.mix", NULL);
+    /* 尤里的复仇 uses the bundle's base expandmd01 rules as-is. */
+    if (strcmp(id, "YR") != 0) {
+        char base_path[PATH_MAX], mode_path[PATH_MAX], cache[PATH_MAX], stamp[PATH_MAX];
+        snprintf(base_path, sizeof base_path, "%s/expandmd01.mix", game_root);
+        snprintf(mode_path, sizeof mode_path, "%s/mode_%s.mix", game_root, id);
+        mode_cache_paths(id, cache, sizeof cache, stamp, sizeof stamp);
+        if (access(mode_path, R_OK) == 0) {
+            int ready = mode_merged_ready(base_path, mode_path, cache, stamp);
+            if (!ready && mode_build_merged(base_path, mode_path, cache)) {
+                mode_write_stamp(base_path, mode_path, stamp);
+                ready = 1;
+                fprintf(stderr, "[mode] merged %s into expandmd01 snapshot\n", id);
+            }
+            if (ready && access(cache, R_OK) == 0)
+                hle_file_override_set("expandmd01.mix", cache);
+            else
+                fprintf(stderr, "[mode] failed to build merged mix for %s\n", id);
+        }
     }
-
-    /* expandmd94.mix: the base rule package (RA2_Main / YR_Main). */
-    const char *main_pkg = (!strcmp(id, "RA2") || !strcmp(id, "GH")) ? "RA2" : "YR";
-    snprintf(path, sizeof path, "%s/mode_main_%s.mix", game_root, main_pkg);
-    if (access(path, R_OK) == 0) hle_file_override_set("expandmd94.mix", path);
 
     fprintf(stderr, "[mode] active version: %s\n", id);
 }

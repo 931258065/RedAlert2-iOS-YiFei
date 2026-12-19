@@ -858,9 +858,26 @@ static int g_touch_inited = 0;
 typedef struct { int64_t id; float x, y; } ScreenTouch;
 static ScreenTouch g_touch_pts[8];
 static int g_touch_n;
-static int g_pinch_active;
-static int64_t g_pinch_f1 = -1, g_pinch_f2 = -1;
-static float g_pinch_start_dist, g_pinch_prev_dist, g_pinch_prev_mx, g_pinch_prev_my;
+/* Two-finger gestures are deliberate actions:
+ *  - both fingers must start on the battlefield (not on HUD/sidebar/menu) and
+ *    be at least ~36pt apart;
+ *  - neither pan nor zoom starts until both fingers have really moved;
+ *  - a short dead-zone must be crossed before the gesture arms;
+ *  - one gesture is either PAN or PINCH for its whole lifetime, never both,
+ *    and PINCH never pans the viewport.
+ * This prevents small accidental two-finger contacts from moving the map or
+ * jittering the zoom. */
+enum { TWO_NONE = 0, TWO_PAN = 1, TWO_PINCH = 2 };
+static int g_two_mode;
+static int g_two_allowed;
+static int64_t g_two_f1 = -1, g_two_f2 = -1;
+static float g_two_sx1, g_two_sy1, g_two_sx2, g_two_sy2;
+static float g_two_start_mx, g_two_start_my, g_two_start_dist;
+static float g_two_prev_mx, g_two_prev_my;
+static float g_two_pinch_base_dist, g_two_pinch_base_zoom;
+static float g_two_pinch_anchor_x, g_two_pinch_anchor_y;
+static int screen_pan_delta_emit(void *ctx, float dx, float dy);
+static void mobile_pan_emit(void *ctx, int vk);
 
 static void touch_pt_update(int64_t id, float x, float y) {
     for (int i = 0; i < g_touch_n; i++) if (g_touch_pts[i].id == id) { g_touch_pts[i].x = x; g_touch_pts[i].y = y; return; }
@@ -873,22 +890,128 @@ static int touch_pt_get(int64_t id, float *x, float *y) {
     for (int i = 0; i < g_touch_n; i++) if (g_touch_pts[i].id == id) { *x = g_touch_pts[i].x; *y = g_touch_pts[i].y; return 1; }
     return 0;
 }
-static void pinch_reset(void) {
-    g_pinch_active = 0;
-    g_pinch_f1 = g_pinch_f2 = -1;
-    g_pinch_start_dist = g_pinch_prev_dist = 0.0f;
+static int touch_in_battle_map(float x, float y) {
+    if (!is_touch_hud_active()) return 0;
+    if (g_dst.w <= 0 || g_dst.h <= 0 || g_src_w <= 0 || g_src_h <= 0) return 0;
+    if (!zoom_has_ui()) return 1;
+    int split_x = g_dst.x + (int)((long long)g_dst.w * (g_src_w - ZOOM_UI_RIGHT) / g_src_w);
+    int split_y = g_dst.y + (int)((long long)g_dst.h * (g_src_h - ZOOM_UI_BOTTOM) / g_src_h);
+    return x >= (float)g_dst.x && x < (float)split_x && y >= (float)g_dst.y && y < (float)split_y;
 }
-static void pinch_begin(void) {
-    pinch_reset();
+static void two_gesture_reset(void) {
+    g_two_mode = TWO_NONE;
+    g_two_allowed = 0;
+    g_two_f1 = g_two_f2 = -1;
+    g_two_start_dist = 0.0f;
+    g_two_prev_mx = g_two_prev_my = 0.0f;
+}
+static void two_gesture_begin(int rw, int rh) {
+    two_gesture_reset();
     if (!g_touch_gesture.pan_active) return;
-    g_pinch_f1 = g_touch_gesture.primary_finger;
-    g_pinch_f2 = g_touch_gesture.secondary_finger;
+    g_two_f1 = g_touch_gesture.primary_finger;
+    g_two_f2 = g_touch_gesture.secondary_finger;
     float x1, y1, x2, y2;
-    if (!touch_pt_get(g_pinch_f1, &x1, &y1) || !touch_pt_get(g_pinch_f2, &x2, &y2)) return;
+    if (!touch_pt_get(g_two_f1, &x1, &y1) || !touch_pt_get(g_two_f2, &x2, &y2)) return;
     float dx = x2 - x1, dy = y2 - y1;
-    g_pinch_start_dist = g_pinch_prev_dist = sqrtf(dx * dx + dy * dy);
-    g_pinch_prev_mx = (x1 + x2) * 0.5f;
-    g_pinch_prev_my = (y1 + y2) * 0.5f;
+    float dist = sqrtf(dx * dx + dy * dy);
+    float short_side = (float)(rw < rh ? rw : rh);
+    if (short_side < 1.0f) short_side = 1.0f;
+    float min_sep = short_side * 0.035f;
+    if (min_sep < 48.0f) min_sep = 48.0f;
+    if (dist < min_sep) return;                          /* fingers resting together */
+    if (!touch_in_battle_map(x1, y1) || !touch_in_battle_map(x2, y2)) return;
+    g_two_allowed = 1;
+    g_two_sx1 = x1; g_two_sy1 = y1;
+    g_two_sx2 = x2; g_two_sy2 = y2;
+    g_two_start_dist = dist;
+    g_two_start_mx = g_two_prev_mx = (x1 + x2) * 0.5f;
+    g_two_start_my = g_two_prev_my = (y1 + y2) * 0.5f;
+}
+/* Returns 1 when this motion was consumed by a two-finger gesture (or its
+ * dead-zone), 0 when normal one-finger/camera handling should continue. */
+static int two_gesture_motion(int rw, int rh, float x1, float y1, float x2, float y2) {
+    if (!g_two_allowed || g_two_f1 < 0) return 1;       /* ignore disallowed two-finger gestures */
+    float ddx = x2 - x1, ddy = y2 - y1;
+    float dist = sqrtf(ddx * ddx + ddy * ddy);
+    float mx = (x1 + x2) * 0.5f, my = (y1 + y2) * 0.5f;
+    float short_side = (float)(rw < rh ? rw : rh);
+    if (short_side < 1.0f) short_side = 1.0f;
+    float finger_slop = short_side * 0.010f;            /* ~10pt: both fingers must move */
+    if (finger_slop < 10.0f) finger_slop = 10.0f;
+    float deadzone = short_side * 0.035f;               /* ~36pt (or ~31pt radius) */
+    if (deadzone < 48.0f) deadzone = 48.0f;
+
+    if (g_two_mode == TWO_NONE) {
+        float m1 = hypotf(x1 - g_two_sx1, y1 - g_two_sy1);
+        float m2 = hypotf(x2 - g_two_sx2, y2 - g_two_sy2);
+        float mdx = mx - g_two_start_mx, mdy = my - g_two_start_my;
+        float md = hypotf(mdx, mdy);
+        float ratio = g_two_start_dist > 1.0f ? dist / g_two_start_dist : 1.0f;
+        float dd = fabsf(dist - g_two_start_dist);
+        if (m1 < finger_slop || m2 < finger_slop) return 1;
+        /* PINCH: distance change dominates and clears both the dead-zone and 8%. */
+        if (dd > deadzone && fabsf(ratio - 1.0f) > 0.08f && dd > md) {
+            g_two_mode = TWO_PINCH;
+            g_two_pinch_base_dist = dist;
+            g_two_pinch_base_zoom = g_zoom;
+            g_two_pinch_anchor_x = mx;
+            g_two_pinch_anchor_y = my;
+            g_two_prev_mx = mx;
+            g_two_prev_my = my;
+            return 1;
+        }
+        /* PAN: midpoint movement dominates, separation stays steady, and both
+         * fingers actually travel along the midpoint direction. */
+        if (md > deadzone && dd <= deadzone * 0.65f && fabsf(ratio - 1.0f) <= 0.15f) {
+            float d1x = x1 - g_two_sx1, d1y = y1 - g_two_sy1;
+            float d2x = x2 - g_two_sx2, d2y = y2 - g_two_sy2;
+            float along1 = (d1x * mdx + d1y * mdy) / (md > 1.0f ? md : 1.0f);
+            float along2 = (d2x * mdx + d2y * mdy) / (md > 1.0f ? md : 1.0f);
+            if (along1 > md * 0.35f && along2 > md * 0.35f) {
+                g_two_mode = TWO_PAN;
+                g_two_prev_mx = mx;
+                g_two_prev_my = my;
+                if (g_zoom <= 1.001f) MobilePan_BeginDrag(&g_touch_pan, hle_ticks_ms());
+                return 1;
+            }
+        }
+        return 1;                                        /* still inside dead-zone */
+    }
+
+    if (g_two_mode == TWO_PAN) {
+        float dmx = mx - g_two_prev_mx, dmy = my - g_two_prev_my;
+        g_two_prev_mx = mx;
+        g_two_prev_my = my;
+        if (dmx != 0.0f || dmy != 0.0f) {
+            if (g_zoom > 1.001f) {
+                zoom_apply(g_zoom, mx, my, mx - dmx, my - dmy);
+            } else {
+                int gw = g_src_w, gh = g_src_h, bpp;
+                if (gw <= 0 || gh <= 0) hle_dd_mode(&gw, &gh, &bpp);
+                if (gw <= 0) gw = 640;
+                if (gh <= 0) gh = 480;
+                float sx = g_view.w > 0 ? (float)gw / (float)g_view.w : 1.0f;
+                float sy = g_view.h > 0 ? (float)gh / (float)g_view.h : 1.0f;
+                MobilePan_OnMove(&g_touch_pan, -dmx * sx, -dmy * sy, hle_ticks_ms(),
+                                 screen_pan_delta_emit, NULL, mobile_pan_emit);
+            }
+        }
+        return 1;
+    }
+
+    /* TWO_PINCH: zoom around the fixed pinch anchor; midpoint motion does not pan. */
+    if (g_two_pinch_base_dist > 1.0f) {
+        float ratio = dist / g_two_pinch_base_dist;
+        if (ratio < 0.2f) ratio = 0.2f;
+        if (ratio > 5.0f) ratio = 5.0f;
+        float new_zoom = g_two_pinch_base_zoom * ratio;
+        if (new_zoom < 1.0f) new_zoom = 1.0f;
+        if (new_zoom > 3.0f) new_zoom = 3.0f;
+        if (fabsf(new_zoom - g_zoom) > 0.0005f)
+            zoom_apply(new_zoom, g_two_pinch_anchor_x, g_two_pinch_anchor_y,
+                       g_two_pinch_anchor_x, g_two_pinch_anchor_y);
+    }
+    return 1;
 }
 static uint32_t g_ctrl_release_tick = 0;
 static int64_t g_movie_skip_finger = -1;
@@ -1059,11 +1182,12 @@ static void process_gesture_output(const MobileTouchGestureOutput *out) {
         case MOBILE_TOUCH_RIGHT_UP:
             hle_input_mouse(WM_RBUTTONUP, ev->x, ev->y);
             break;
-        case MOBILE_TOUCH_PAN_BEGIN:
-            MobilePan_BeginDrag(&g_touch_pan, hle_ticks_ms());
-            break;
         case MOBILE_TOUCH_PAN_END:
-            MobilePan_EndDrag(&g_touch_pan, hle_ticks_ms());
+            if (g_two_mode == TWO_PAN && g_zoom <= 1.001f) {
+                MobilePan_EndDrag(&g_touch_pan, hle_ticks_ms());
+            } else {
+                MobilePan_StopInertia(&g_touch_pan);
+            }
             MobilePan_Reset(&g_touch_pan);
             break;
         }
@@ -1172,7 +1296,7 @@ void hle_screen_pump(void) {
                 MobileTouchGesture_CancelTap(&g_touch_gesture);
             }
             process_gesture_output(&out);
-            if (g_touch_gesture.pan_active && g_pinch_f1 < 0) pinch_begin();
+            if (g_touch_gesture.pan_active && g_two_f1 < 0) two_gesture_begin(rw, rh);
             break;
         }
         case SDL_FINGERMOTION: {
@@ -1212,41 +1336,10 @@ void hle_screen_pump(void) {
                 MobileTouchGesture_NotifyPanMotion(&g_touch_gesture, (int64_t)e.tfinger.fingerId, gx, gy);
                 if (g_touch_gesture.two_finger_panned) {
                     float x1, y1, x2, y2;
-                    int have_pair = g_pinch_f1 >= 0 &&
-                        touch_pt_get(g_pinch_f1, &x1, &y1) && touch_pt_get(g_pinch_f2, &x2, &y2);
-                    if (have_pair) {
-                        float ddx = x2 - x1, ddy = y2 - y1;
-                        float dist = sqrtf(ddx * ddx + ddy * ddy);
-                        float mx = (x1 + x2) * 0.5f, my = (y1 + y2) * 0.5f;
-                        float slop = (float)rw * 0.012f;
-                        if (slop < 12.0f) slop = 12.0f;
-                        if (!g_pinch_active && fabsf(dist - g_pinch_start_dist) > slop) g_pinch_active = 1;
-                        if (g_pinch_active || g_zoom > 1.001f) {
-                            float ratio = g_pinch_prev_dist > 1.0f ? dist / g_pinch_prev_dist : 1.0f;
-                            if (ratio < 0.5f) ratio = 0.5f;
-                            if (ratio > 2.0f) ratio = 2.0f;
-                            zoom_apply(g_zoom * ratio, mx, my, g_pinch_prev_mx, g_pinch_prev_my);
-                            g_pinch_prev_dist = dist;
-                            g_pinch_prev_mx = mx;
-                            g_pinch_prev_my = my;
-                            break;
-                        }
-                        g_pinch_prev_dist = dist;
-                        g_pinch_prev_mx = mx;
-                        g_pinch_prev_my = my;
+                    if (g_two_f1 >= 0 && touch_pt_get(g_two_f1, &x1, &y1) &&
+                        touch_pt_get(g_two_f2, &x2, &y2)) {
+                        two_gesture_motion(rw, rh, x1, y1, x2, y2);
                     }
-                    int gw = g_src_w, gh = g_src_h, bpp;
-                    if (gw <= 0 || gh <= 0) hle_dd_mode(&gw, &gh, &bpp);
-                    if (gw <= 0) gw = 640;
-                    if (gh <= 0) gh = 480;
-                    float scale_x = (g_view.w > 0 && rw > 0) ? ((float)rw * (float)gw / (float)g_view.w) : (float)gw;
-                    float scale_y = (g_view.h > 0 && rh > 0) ? ((float)rh * (float)gh / (float)g_view.h) : (float)gh;
-
-                    /* Direct touch map dragging: sliding fingers left (dx < 0) drags the map left (camera moves right) */
-                    float delta_x = -e.tfinger.dx * scale_x * 0.5f;
-                    float delta_y = -e.tfinger.dy * scale_y * 0.5f;
-
-                    MobilePan_OnMove(&g_touch_pan, delta_x, delta_y, hle_ticks_ms(), screen_pan_delta_emit, NULL, mobile_pan_emit);
                 }
                 break;
             }
@@ -1297,8 +1390,8 @@ void hle_screen_pump(void) {
             MobileTouchGestureOutput out;
             int was_pan = g_touch_gesture.pan_active;
             MobileTouchGesture_End(&g_touch_gesture, fid, gx, gy, &out);
-            if (was_pan) pinch_reset();
             process_gesture_output(&out);
+            if (was_pan) two_gesture_reset();
             /* Park the pointer just inside the border so letting go at an edge
              * does not leave the game scrolling forever. */
             if (!g_touch_gesture.primary_active && !g_touch_gesture.swallow_active) {
