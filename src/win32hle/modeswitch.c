@@ -28,6 +28,11 @@ static const ModeEntry k_modes[] = {
     { "DDLYGH", "尤里版新共辉" },
     { "TR",     "第三帝国" },
     { "ZDYT",   "防守模式1" },
+    { "MO",     "心灵终结(试验)" },
+    { "TECH40", "科技时代4.0" },
+    { "TECH27", "红警2科技时代2.7" },
+    { "YF",     "超级要塞2.0(试验)" },
+    { "ZB49",   "争霸4.9极限防守(试验)" },
 };
 #define MODE_COUNT ((int)(sizeof(k_modes) / sizeof(k_modes[0])))
 
@@ -68,6 +73,266 @@ static int mode_write(const char *id) {
     fprintf(f, "%s\n", id);
     fclose(f);
     return 1;
+}
+
+static uint8_t *mode_read_file(const char *path, size_t *out_len);
+
+/* ------------------------------------------------------- per-mode settings
+ * YR persists the skirmish map/mode, slots and game options in one shared
+ * Documents/RA2MD.ini.  Switching from ZB49 (GameMode=41) to a stock YR map
+ * (GameMode=1), or the other way around, therefore silently kept the old
+ * map list; ZB49 could even start and end in three seconds.  Keep one full
+ * snapshot of RA2MD.ini per mode and restore it atomically at launch.
+ */
+static void mode_dir(char *out, size_t n) {
+    char path[PATH_MAX];
+    mode_file_path(path, sizeof path);
+    char *slash = strrchr(path, '/');
+    if (slash) { *slash = 0; snprintf(out, n, "%s", path); }
+    else snprintf(out, n, ".");
+}
+
+static void mode_active_ini_path(char *out, size_t n) {
+    char dir[PATH_MAX];
+    mode_dir(dir, sizeof dir);
+    snprintf(out, n, "%s/RA2MD.ini", dir);
+}
+
+static void mode_profile_path(const char *id, char *out, size_t n) {
+    char dir[PATH_MAX];
+    mode_dir(dir, sizeof dir);
+    snprintf(out, n, "%s/ra2_mode_%s_settings.ini", dir, id);
+}
+
+static void mode_last_path(char *out, size_t n) {
+    char dir[PATH_MAX];
+    mode_dir(dir, sizeof dir);
+    snprintf(out, n, "%s/ra2_mode_last.txt", dir);
+}
+
+static int mode_copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return 0;
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+    FILE *out = fopen(tmp, "wb");
+    if (!out) { fclose(in); return 0; }
+    char buf[65536];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    if (ferror(in)) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    fclose(in);
+    if (!ok || rename(tmp, dst) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+
+static void mode_profile_save(const char *id) {
+    if (!mode_id_valid(id)) return;
+    char active[PATH_MAX], profile[PATH_MAX];
+    mode_active_ini_path(active, sizeof active);
+    mode_profile_path(id, profile, sizeof profile);
+    if (access(active, R_OK) == 0 && mode_copy_file(active, profile))
+        fprintf(stderr, "[mode] saved settings for %s\n", id);
+}
+
+static void mode_last_read(char *out, size_t n) {
+    char path[PATH_MAX];
+    out[0] = 0;
+    mode_last_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%31s", out) != 1) out[0] = 0;
+        fclose(f);
+    }
+    if (!mode_id_valid(out)) out[0] = 0;
+}
+
+static void mode_last_write(const char *id) {
+    char path[PATH_MAX];
+    mode_last_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n", id); fclose(f); }
+}
+
+/* Replace only the [Skirmish] section, leaving audio/video/user sections
+ * alone.  The defaults are valid for a fresh write from the bundle INI. */
+static int mode_skirmish_reset(const char *path, const char *id) {
+    size_t len = 0;
+    uint8_t *raw = mode_read_file(path, &len);
+    char block[1024];
+    int zb = !strcmp(id, "ZB49");
+    int mo = !strcmp(id,"MO");
+    int duel = zb || mo || !strcmp(id,"RA2") || !strcmp(id,"TECH27");
+    const char *slot2 = duel ? "Slot02=1,-2,-2" : "Slot02=6,1,-2";
+    const char *slot3 = duel ? "Slot03=1,-2,-2" : "Slot03=6,2,-2";
+    int n = snprintf(block, sizeof block,
+        "[Skirmish]\r\nGameMode=%d\r\nScenIndex=%d\r\nGameSpeed=1\r\n"
+        "Credits=%d\r\nUnitCount=10\r\nShortGame=no\r\n"
+        "SuperWeaponsAllowed=yes\r\nBuildOffAlly=yes\r\nMCVRepacks=yes\r\n"
+        "CratesAppear=yes\r\nSlot01=6,0,-2\r\n%s\r\n%s\r\n"
+        "Slot04=1,-2,-2\r\nSlot05=1,-2,-2\r\n"
+        "Slot06=1,-2,-2\r\nSlot07=1,-2,-2\r\n",
+        zb ? 41 : 1, mo ? 91 : duel ? 0 : 33, zb ? 20000 : 10000, slot2, slot3);
+    if (n <= 0 || (size_t)n >= sizeof block) { free(raw); return 0; }
+
+    size_t start = (size_t)-1, end = len;
+    size_t at = 0;
+    while (raw && at < len) {
+        size_t line = at;
+        while (at < len && raw[at] != '\n') at++;
+        if (at < len) at++;
+        char *p = (char *)raw + line;
+        while (p < (char *)raw + at && (*p == ' ' || *p == '\t')) p++;
+        if (p + 10 <= (char *)raw + at && !strncasecmp(p, "[Skirmish]", 10)) {
+            start = line;
+            while (at < len) {
+                size_t ls = at;
+                while (at < len && raw[at] != '\n') at++;
+                if (at < len) at++;
+                char *q = (char *)raw + ls;
+                while (q < (char *)raw + at && (*q == ' ' || *q == '\t')) q++;
+                if (q < (char *)raw + at && *q == '[') { end = ls; break; }
+            }
+            if (end == len) end = len;
+            break;
+        }
+    }
+    if (start == (size_t)-1) { start = len; end = len; }
+
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(raw); return 0; }
+    int ok = 1;
+    if (start && fwrite(raw, 1, start, f) != start) ok = 0;
+    if (ok && fwrite(block, 1, (size_t)n, f) != (size_t)n) ok = 0;
+    if (ok && end < len && fwrite(raw + end, 1, len - end, f) != len - end) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    free(raw);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+
+/* SkirmishCountry is stored in [MultiPlayer] Side=, outside [Skirmish].
+ * A new mode must not inherit a country name which may not exist there
+ * (for example RA2 has no YuriCountry).  First visits start at Americans;
+ * later visits restore the country from that mode's full saved profile. */
+static int mode_reset_player_side(const char *path) {
+    FILE *in = fopen(path, "r");
+    if (!in) return 0;
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *out = fopen(tmp, "w");
+    if (!out) { fclose(in); return 0; }
+    char line[1024];
+    int in_mp = 0, changed = 0;
+    while (fgets(line, sizeof line, in)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') in_mp = !strncasecmp(p, "[MultiPlayer]", 12);
+        else if (in_mp && !strncasecmp(p, "Side=", 5)) {
+            fputs("Side=Americans\r\n", out);
+            changed = 1;
+            continue;
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    if (fclose(out) != 0) changed = 0;
+    if (!changed || rename(tmp, path) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+
+/* Recover only an entirely closed skirmish, leaving LAN and live slots alone.
+ * Policy 0 repairs TECH40 Terror Island, 1 allows YR modes 1/9,
+ * 2 only repairs standard battle (never custom ZB49/YF modes). */
+static int recover_closed_slots(const char *path, int yr) {
+    FILE *in = fopen(path, "rb");
+    if (!in) return 0;
+    char line[1024];
+    int section = 0, mode = 0, map = 0, mask = 0;
+    long first = -1, scenario = -1;
+    while (fgets(line, sizeof line, in)) {
+        size_t n = strlen(line);
+        if (n == sizeof line - 1 && line[n-1] != '\n') goto unchanged;
+        line[strcspn(line, "\r\n")] = 0;
+        if (*line == '[') {
+            if (section) break;
+            section = !strcasecmp(line, "[Skirmish]");
+        } else if (section) {
+            if (!strncasecmp(line, "GameMode=", 9)) mode = !strcmp(line+9, "1") || (yr == 1 && !strcmp(line+9, "9"));
+            if (!strncasecmp(line, "ScenIndex=", 10)) {
+                map = yr ? (line[10] && !line[10+strspn(line+10,"0123456789")]) : !strcmp(line+10, "40");
+                scenario = ftell(in) - (long)n + 10;
+            }
+            if (!strncasecmp(line, "Slot0", 5)) {
+                if (line[5] < '1' || line[5] > '7' || strcmp(line+6, "=1,-2,-2")) goto unchanged;
+                int bit = 1 << (line[5]-'1');
+                if (mask & bit) goto unchanged;
+                mask |= bit;
+                if (bit == 1) first = ftell(in) - (long)n + 7;
+            }
+        }
+    }
+    if (ferror(in) || !map || !mode || mask != 127 || first < 0 || scenario < 0) goto unchanged;
+    rewind(in);
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *out = fopen(tmp, "wb");
+    if (!out) goto unchanged;
+    long pos = 0;
+    int ch;
+    while ((ch = fgetc(in)) != EOF) {
+        /* Terror Island clears even a single opponent on dialog open.
+           Restore the known playable Siege map and keep the game options. */
+        if (!yr && (pos == scenario || pos == scenario + 1)) ch = '3';
+        if (pos == first) fputs(yr ? "4,-2,-2" : "6,0,-2", out);
+        if (pos < first || pos >= first + 7) fputc(ch, out);
+        pos++;
+    }
+    int ok = !ferror(in) && !ferror(out) && pos >= first + 7;
+    fclose(in);
+    if (fclose(out) || !ok || rename(tmp, path)) { unlink(tmp); return 0; }
+    return 1;
+unchanged:
+    fclose(in);
+    return 0;
+}
+
+static void mode_settings_activate(const char *id) {
+    char last[32];
+    mode_last_read(last, sizeof last);
+    if (!last[0]) {
+        /* First launch after installing this change: keep the current INI so
+         * an in-progress setup is not disturbed.  From here on every switch
+         * gets its own saved profile. */
+        mode_last_write(id);
+        fprintf(stderr, "[mode] settings profile tracking starts at %s\n", id);
+        return;
+    }
+    if (!strcmp(last, id)) return;
+
+    mode_profile_save(last);        /* capture the outgoing mode's latest settings */
+    char active[PATH_MAX], profile[PATH_MAX];
+    mode_active_ini_path(active, sizeof active);
+    mode_profile_path(id, profile, sizeof profile);
+    if (access(profile, R_OK) == 0) {
+        if (mode_copy_file(profile, active))
+            fprintf(stderr, "[mode] restored settings profile for %s\n", id);
+    } else {
+        /* First visit: begin with mode-safe skirmish defaults. */
+        if (mode_skirmish_reset(active, id)) {
+            mode_reset_player_side(active);
+            mode_profile_save(id);
+            fprintf(stderr, "[mode] seeded settings profile for %s\n", id);
+        } else {
+            fprintf(stderr, "[mode] could not seed settings profile for %s\n", id);
+        }
+    }
+    mode_last_write(id);
 }
 
 static const char *mode_label(const char *id) {
@@ -204,58 +469,100 @@ static uint8_t *mode_merge_localdb(const uint8_t *base, uint32_t blen,
     return out;
 }
 
-static int mode_build_merged(const char *base_path, const char *mode_path, const char *out_path) {
-    size_t blen = 0, mlen = 0;
-    uint8_t *braw = mode_read_file(base_path, &blen);
-    uint8_t *mraw = mode_read_file(mode_path, &mlen);
-    int ok = 0;
-    ModeMix base, mode;
-    memset(&base, 0, sizeof base);
-    memset(&mode, 0, sizeof mode);
-    ModeMixEntry *ents = NULL;
-    uint8_t *ldb = NULL;
-    uint8_t *out = NULL;
-    const uint8_t *bldb = NULL, *mldb = NULL;
-    uint32_t bldb_sz = 0, mldb_sz = 0;
-    if (!braw || !mraw) goto done;
-    if (!mode_mix_parse(braw, blen, &base) || !mode_mix_parse(mraw, mlen, &mode)) goto done;
+/* MixFileClass looks entries up with a binary search using signed 32-bit ID
+ * order; appending mode entries unsorted makes ARTMD.INI etc. unfindable. */
+static int mode_entry_cmp(const void *a, const void *b) {
+    int32_t ia = (int32_t)((const ModeMixEntry *)a)->id;
+    int32_t ib = (int32_t)((const ModeMixEntry *)b)->id;
+    return (ia > ib) - (ia < ib);
+}
 
-    int cap = (int)base.count + (int)mode.count + 4;
-    ents = (ModeMixEntry *)calloc((size_t)cap, sizeof *ents);
-    if (!ents) goto done;
-    int n = 0;
-    for (int i = 0; i < (int)base.count; i++) {
-        ents[n++] = base.entries[i];
-        if (base.entries[i].id == MODE_LOCALDB_ID) {
-            bldb = base.entries[i].data;
-            bldb_sz = base.entries[i].size;
+/* Layer several MIX archives into one snapshot: later layers override earlier
+ * ones by file ID, and their local name databases are merged. This lets a
+ * total conversion's packs live inside the single expandmd01.mix the engine
+ * is known to mount first. */
+/* DDLYGH China uses Side=Nod. Its building planner must use Nod (1)
+ * rather than the unsupported fourth side. Only edit the cached rules. */
+static unsigned china_planning_side(uint8_t *data, size_t size) {
+    const char key[]="AIBasePlanningSide=3";
+    const size_t len=sizeof key-1;
+    unsigned changes=0;
+    for (size_t i=0;i+len<=size;i++) {
+        if (i && data[i-1]!='\n') continue;
+        if (memcmp(data+i,key,len)) continue;
+        if (i+len<size && !strchr(" ;\t\r\n",data[i+len])) continue;
+        data[i+len-1]='1';
+        ++changes;
+    }
+    return changes;
+}
+
+static int mode_build_merged_layers(const char *const *paths, int nlayers, const char *out_path, const char *mode) {
+    int ok = 0;
+    uint8_t **raws = (uint8_t **)calloc((size_t)nlayers, sizeof *raws);
+    size_t *lens = (size_t *)calloc((size_t)nlayers, sizeof *lens);
+    ModeMix *mixes = (ModeMix *)calloc((size_t)nlayers, sizeof *mixes);
+    ModeMixEntry *ents = NULL;
+    int n = 0, cap = 0;
+    uint8_t *ldb = NULL;
+    uint32_t ldb_len = 0;
+    int ldb_owned = 0;
+    uint8_t *out = NULL;
+    uint32_t out_flags = 0;
+    if (!raws || !lens || !mixes || nlayers <= 0) goto done;
+
+    for (int i = 0; i < nlayers; i++) {
+        raws[i] = mode_read_file(paths[i], &lens[i]);
+        if (!raws[i]) goto done;
+        if (!mode_mix_parse(raws[i], lens[i], &mixes[i])) goto done;
+        if (i == 0) out_flags = mixes[i].flags;
+        if (n + (int)mixes[i].count + 4 > cap) {
+            int ncap = n + (int)mixes[i].count + 64;
+            ModeMixEntry *ne = (ModeMixEntry *)realloc(ents, (size_t)ncap * sizeof *ne);
+            if (!ne) goto done;
+            ents = ne;
+            cap = ncap;
+        }
+        for (int k = 0; k < (int)mixes[i].count; k++) {
+            ModeMixEntry me = mixes[i].entries[k];
+            if (me.id == MODE_LOCALDB_ID) {
+                if (!ldb_len) {
+                    ldb = me.data;
+                    ldb_len = me.size;
+                    ldb_owned = 0;
+                } else {
+                    uint32_t nl = 0;
+                    uint8_t *m = mode_merge_localdb(ldb, ldb_len, me.data, me.size, &nl);
+                    if (m) {
+                        if (ldb_owned) free(ldb);
+                        ldb = m;
+                        ldb_len = nl;
+                        ldb_owned = 1;
+                    }
+                }
+                continue;
+            }
+            int found = -1;
+            for (int q = 0; q < n; q++)
+                if (ents[q].id == me.id) { found = q; break; }
+            if (found >= 0) ents[found] = me;
+            else ents[n++] = me;
         }
     }
-    for (int i = 0; i < (int)mode.count; i++) {
-        ModeMixEntry me = mode.entries[i];
-        if (me.id == MODE_LOCALDB_ID) { mldb = me.data; mldb_sz = me.size; continue; }
+    if (ldb_len) {
         int found = -1;
-        for (int k = 0; k < n; k++)
-            if (ents[k].id == me.id) { found = k; break; }
-        if (found >= 0) ents[found] = me;
-        else if (n < cap) ents[n++] = me;
-    }
-    uint32_t ldb_sz = 0;
-    if (mldb && bldb) ldb = mode_merge_localdb(bldb, bldb_sz, mldb, mldb_sz, &ldb_sz);
-    else if (mldb) { ldb = (uint8_t *)mldb; ldb_sz = mldb_sz; }
-    if (ldb) {
-        int found = -1;
-        for (int k = 0; k < n; k++)
-            if (ents[k].id == MODE_LOCALDB_ID) { found = k; break; }
-        if (found >= 0) { ents[found].data = ldb; ents[found].size = ldb_sz; }
+        for (int q = 0; q < n; q++)
+            if (ents[q].id == MODE_LOCALDB_ID) { found = q; break; }
+        if (found >= 0) { ents[found].data = ldb; ents[found].size = ldb_len; }
         else if (n < cap) {
             ents[n].id = MODE_LOCALDB_ID;
             ents[n].data = ldb;
-            ents[n].size = ldb_sz;
+            ents[n].size = ldb_len;
             n++;
         }
     }
     if (n > 0xffff) goto done;
+    qsort(ents, (size_t)n, sizeof *ents, mode_entry_cmp);
     size_t hdr = 10u + (size_t)n * 12u;
     uint64_t body64 = 0;
     for (int k = 0; k < n; k++) body64 += ents[k].size;
@@ -263,7 +570,7 @@ static int mode_build_merged(const char *base_path, const char *mode_path, const
     size_t total = hdr + (size_t)body64;
     out = (uint8_t *)malloc(total);
     if (!out) goto done;
-    mix_wr32(out, base.flags);
+    mix_wr32(out, out_flags);
     mix_wr16(out + 4, (uint16_t)n);
     mix_wr32(out + 6, (uint32_t)body64);
     size_t off = 0;
@@ -273,6 +580,10 @@ static int mode_build_merged(const char *base_path, const char *mode_path, const
         mix_wr32(e + 4, (uint32_t)off);
         mix_wr32(e + 8, ents[k].size);
         if (ents[k].size) memcpy(out + hdr + off, ents[k].data, ents[k].size);
+        if (!strcmp(mode,"DDLYGH") && ents[k].id==0x8218F9F4u) {
+            unsigned changes=china_planning_side(out+hdr+off,ents[k].size);
+            fprintf(stderr,"[mode] China building planner entries updated: %u\n",changes);
+        }
         off += ents[k].size;
     }
     char tmp[PATH_MAX];
@@ -285,13 +596,16 @@ static int mode_build_merged(const char *base_path, const char *mode_path, const
     if (rename(tmp, out_path) != 0) { unlink(tmp); goto done; }
     ok = 1;
 done:
-    if (ldb && ldb != mldb) free(ldb);
+    if (ldb_owned) free(ldb);
     free(out);
     free(ents);
-    free(base.entries);
-    free(mode.entries);
-    free(braw);
-    free(mraw);
+    for (int i = 0; i < nlayers; i++) {
+        if (mixes) free(mixes[i].entries);
+        if (raws) free(raws[i]);
+    }
+    free(mixes);
+    free(raws);
+    free(lens);
     return ok;
 }
 
@@ -308,58 +622,312 @@ static void mode_cache_paths(const char *id, char *cache, size_t nc, char *stamp
     while (dl > 1 && dir[dl - 1] == '/') dir[--dl] = 0;
 #endif
     snprintf(cache, nc, "%s/ra2_mode_%s_merged.mix", dir, id);
-    snprintf(stamp, ns, "%s/ra2_mode_%s_merged.stamp", dir, id);
+    snprintf(stamp, ns, "%s/ra2_mode_%s_merged%s.stamp", dir, id, !strcmp(id,"DDLYGH") ? "_planner1" : "");
 }
 
-static int mode_merged_ready(const char *base_path, const char *mode_path,
+static int mode_layers_signature(const char *const *paths, int nlayers,
+                                 long long *total_size, long long *total_mtime) {
+    long long sz = 0, mt = 0;
+    for (int i = 0; i < nlayers; i++) {
+        struct stat st;
+        if (stat(paths[i], &st) != 0) return 0;
+        sz += (long long)st.st_size;
+        mt += (long long)st.st_mtime;
+    }
+    *total_size = sz;
+    *total_mtime = mt;
+    return 1;
+}
+
+static int mode_merged_ready(const char *const *paths, int nlayers,
                              const char *cache, const char *stamp) {
-    struct stat sb, sm, sc;
-    if (stat(base_path, &sb) != 0 || stat(mode_path, &sm) != 0 || stat(cache, &sc) != 0) return 0;
+    struct stat sc;
+    long long sz = 0, mt = 0;
+    if (!mode_layers_signature(paths, nlayers, &sz, &mt)) return 0;
+    if (stat(cache, &sc) != 0) return 0;
     FILE *f = fopen(stamp, "r");
     if (!f) return 0;
     char ver[32] = {0};
-    long long bs = 0, bm = 0, ms = 0, mm = 0;
-    int got = fscanf(f, "%31s %lld %lld %lld %lld", ver, &bs, &bm, &ms, &mm);
+    long long bs = 0, bm = 0, bn = 0;
+    int got = fscanf(f, "%31s %lld %lld %lld", ver, &bs, &bm, &bn);
     fclose(f);
-    if (got != 5 || strcmp(ver, "mergev3") != 0) return 0;
-    return (long long)sb.st_size == bs && (long long)sb.st_mtime == bm &&
-           (long long)sm.st_size == ms && (long long)sm.st_mtime == mm;
+    if (got != 4 || strcmp(ver, "mergev6") != 0) return 0;
+    return bs == sz && bm == mt && bn == (long long)nlayers;
 }
 
-static void mode_write_stamp(const char *base_path, const char *mode_path, const char *stamp) {
-    struct stat sb, sm;
-    if (stat(base_path, &sb) != 0 || stat(mode_path, &sm) != 0) return;
+static void mode_write_stamp(const char *const *paths, int nlayers, const char *stamp) {
+    long long sz = 0, mt = 0;
+    if (!mode_layers_signature(paths, nlayers, &sz, &mt)) return;
     FILE *f = fopen(stamp, "w");
     if (!f) return;
-    fprintf(f, "mergev3 %lld %lld %lld %lld\n",
-            (long long)sb.st_size, (long long)sb.st_mtime,
-            (long long)sm.st_size, (long long)sm.st_mtime);
+    fprintf(f, "mergev6 %lld %lld %d\n", sz, mt, nlayers);
     fclose(f);
+}
+
+static void mode_pairs_apply(const char *game_root, const char *tag,
+                             const char *pairs[][2], size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", game_root, pairs[i][1]);
+        if (access(path, R_OK) == 0)
+            hle_file_override_set(pairs[i][0], path);
+        else
+            fprintf(stderr, "[mode] %s asset missing: %s\n", tag, path);
+    }
 }
 
 void hle_mode_apply_overrides(const char *game_root) {
     char id[32];
     hle_mode_read(id, sizeof id);
+    mode_settings_activate(id);
+    {
+        int standard_only = !strcmp(id,"ZB49") || !strcmp(id,"YF");
+        char active[PATH_MAX];
+        mode_active_ini_path(active, sizeof active);
+        if ((!strcmp(id,"TECH40") && recover_closed_slots(active,0)) ||
+            recover_closed_slots(active, standard_only ? 2 : 1))
+            mode_profile_save(id);
+    }
 
     hle_file_override_clear();
+    static const char *mo_only_files[] = {
+        "MPBattleMO.ini", "MPCoopMO.ini", "MPFreeForAllMO.ini",
+        "MPUnholyMO.ini", "MISSIONSMD.PKT"
+    };
+    for (size_t i = 0; i < sizeof mo_only_files / sizeof mo_only_files[0]; i++)
+        hle_file_override_set(mo_only_files[i], NULL);
 
-    /* Hide the legacy GH package and ZDYT alias; mode data now goes through
-     * the merged expandmd01 so it is not shadowed by the base YR rules. */
+    /* Internal catalog must not be enumerated as a second map pack. */
+    hle_file_override_set("yr_playable.pkt", NULL);
+    /* Match the map pack bound below. Never feed YR-only maps to RA2. */
+    int classic = !strcmp(id,"RA2") || !strcmp(id,"TECH27");
+    int shared = !strcmp(id,"YR") || !strcmp(id,"GH") || !strcmp(id,"DDLYGH") ||
+                 !strcmp(id,"TR") || !strcmp(id,"ZDYT");
+    extern void hle_use_yr_icons(int enabled);
+    hle_use_yr_icons(!strcmp(id, "YR"));
+    int custom = !strcmp(id,"YF") || !strcmp(id,"ZB49");
+    hle_use_standard_maps(custom ? 3 : classic ? 2 : (shared || !strcmp(id,"TECH40") || !strcmp(id,"MO")));
+    hle_file_override_set("legacy_playable.pkt", NULL);
+    if (classic) {
+        static const char *pairs[][2] = {{"MISSIONSMD.PKT", "legacy_playable.pkt"}};
+        mode_pairs_apply(game_root,id,pairs,1);
+    } else if (custom) {
+        static const char *pairs[][2] = {{"MISSIONSMD.PKT", "fs_playable.dat"}};
+        mode_pairs_apply(game_root,id,pairs,1);
+    } else if (shared) {
+        /* Bonus maps 201..218 have no corresponding bundled scenarios.
+         * Selecting them clears every opponent, even in the next game. */
+        static const char *pairs[][2] = {
+            {"MISSIONSMD.PKT", "yr_playable.pkt"},
+        };
+        mode_pairs_apply(game_root, id, pairs, sizeof pairs / sizeof pairs[0]);
+    }
+
+    /* The base multimd.mix is a 27-byte placeholder. These YR catalogs
+     * also reference duel and Megawealth maps outside Maps/Standard. */
+    if (shared || !strcmp(id, "TECH40")) {
+        static const char *maps[][2] = {{"multimd.mix", "yf_multimd.mix"}};
+        mode_pairs_apply(game_root, id, maps, 1);
+    }
+
+    /* Total conversions (MO/YF/ ZB49/TECH40/TECH27) were built against the
+     * stock YR 1.001 data layout (flat encrypted mixes). The bundle's base
+     * game is the Chinese 2025 HD repack whose mixes use a different layout
+     * and carry extra HD shell assets in expandmd01; mixing the two breaks
+     * palettes, dialogs and rules. Give those modes a clean stock YR base. */
+    int stock_base = !strcmp(id, "MO") || !strcmp(id, "TECH40") ||
+                     !strcmp(id, "TECH27") || !strcmp(id, "YF") ||
+                     !strcmp(id, "ZB49");
+    /* The repack's legacy GH package ships rules.ini/art.ini in expandmd97;
+     * hide it in every mode so it cannot shadow the selected version. */
     hle_file_override_set("expandmd97.mix", NULL);
     hle_file_override_set("expandmd02.mix", NULL);
+    if (stock_base) {
+        hle_file_override_set("expandmd94.mix", NULL);
+        hle_file_override_set("expandmd96.mix", NULL);
+        hle_file_override_set("expandmd97.mix", NULL);
+        hle_file_override_set("expandmd02.mix", NULL);
+        static const char *stock_pairs[][2] = {
+            { "ra2md.mix", "mo_base_ra2md.mix" },
+            { "ra2.mix", "mo_base_ra2.mix" },
+            { "mapsmd03.mix", "stock_mapsmd03.mix" },
+        };
+        mode_pairs_apply(game_root, "stock", stock_pairs,
+                         sizeof stock_pairs / sizeof stock_pairs[0]);
+    } else {
+        /* Hide the legacy GH package and ZDYT alias; mode data now goes
+         * through the merged expandmd01 so it is not shadowed by base rules. */
+        hle_file_override_set("expandmd97.mix", NULL);
+        hle_file_override_set("expandmd02.mix", NULL);
+    }
 
-    /* 尤里的复仇 uses the bundle's base expandmd01 rules as-is. */
-    if (strcmp(id, "YR") != 0) {
-        char base_path[PATH_MAX], mode_path[PATH_MAX], cache[PATH_MAX], stamp[PATH_MAX];
-        snprintf(base_path, sizeof base_path, "%s/expandmd01.mix", game_root);
-        snprintf(mode_path, sizeof mode_path, "%s/mode_%s.mix", game_root, id);
+    if (!strcmp(id, "MO")) {
+        /* MO ships expandmo94..99; vanilla YR only scans expandmd##, alias
+         * them into unused slots so they load over the stock base. */
+        for (int i = 0; i < 6; i++) {
+            char mo_path[PATH_MAX], logical[32];
+            snprintf(mo_path, sizeof mo_path, "%s/mo%d.mix", game_root, 94 + i);
+            snprintf(logical, sizeof logical, "expandmd%d.mix", 11 + i);
+            if (access(mo_path, R_OK) == 0)
+                hle_file_override_set(logical, mo_path);
+            else
+                fprintf(stderr, "[mode] MO asset missing: %s\n", mo_path);
+        }
+        static const char *pairs[][2] = {
+            { "ra2md.csf", "mo_ra2md.csf" },
+            { "language.mix", "mo_language.mix" },
+            { "langmd.mix", "mo_langmd.mix" },
+        };
+        mode_pairs_apply(game_root, "MO", pairs, sizeof pairs / sizeof pairs[0]);
+        /* These map-list helpers are part of the MO repair only.  Bind them
+         * explicitly instead of leaving loose files in the app root where
+         * another mode could see them. */
+        for (size_t i = 0; i < sizeof mo_only_files / sizeof mo_only_files[0]; i++) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof path, "%s/%s", game_root, !strcmp(mo_only_files[i],"MISSIONSMD.PKT") ? "mo_playable.dat" : mo_only_files[i]);
+            if (access(path, R_OK) == 0) hle_file_override_set(mo_only_files[i], path);
+            else fprintf(stderr, "[mode] MO map-list asset missing: %s\n", path);
+        }
+    } else if (!strcmp(id, "TECH40")) {
+        static const char *pairs[][2] = {
+            { "expandmd02.mix", "tech40_Expandmd02.mix" },
+            { "expandmd03.mix", "tech40_Expandmd03.mix" },
+            { "expandmd97.mix", "tech40_Expandmd97.mix" },
+            { "expandmd98.mix", "tech40_Expandmd98.mix" },
+            { "ecachemd99.mix", "tech40_Ecachemd99.mix" },
+            { "language.mix", "tech40_language.mix" },
+            { "langmd.mix", "tech40_langmd.mix" },
+            { "ra2md.csf", "tech40_ra2md.csf" },
+        };
+        mode_pairs_apply(game_root, "TECH40", pairs, sizeof pairs / sizeof pairs[0]);
+    } else if (!strcmp(id, "RA2")) {
+        /* RA2 rules predate Yuri's Revenge and crash on maps that place
+         * YR-only buildings, so serve the filtered RA2-compatible map pack. */
+        static const char *pairs[][2] = {
+            { "mapsmd03.mix", "mapsmd03_ra2.mix" },
+        };
+        mode_pairs_apply(game_root, "RA2", pairs, sizeof pairs / sizeof pairs[0]);
+    } else if (!strcmp(id, "TECH27")) {
+        static const char *pairs[][2] = {
+            { "mapsmd03.mix", "mapsmd03_ra2.mix" },
+            { "expandmd99.mix", "tech27_Expand99.mix" },
+            { "ecachemd01.mix", "tech27_Ecache01.mix" },
+            { "ecachemd02.mix", "tech27_Ecache02.mix" },
+            { "ecachemd03.mix", "tech27_Ecache03.mix" },
+            { "ecachemd04.mix", "tech27_Ecache04.mix" },
+            { "ecache01.mix", "tech27_Ecache01.mix" },
+            { "ecache02.mix", "tech27_Ecache02.mix" },
+            { "ecache03.mix", "tech27_Ecache03.mix" },
+            { "ecache04.mix", "tech27_Ecache04.mix" },
+            { "language.mix", "tech27_language.mix" },
+            { "ra2md.csf", "tech27_ra2md.csf" },
+        };
+        mode_pairs_apply(game_root, "TECH27", pairs, sizeof pairs / sizeof pairs[0]);
+    } else if (!strcmp(id, "YF")) {
+        static const char *pairs[][2] = {
+            { "expandmd01.mix", "yf_base.mix" },
+            { "expandmd99.mix", "yf_extra.mix" },
+            { "multimd.mix", "yf_multimd.mix" },
+            { "langmd.mix", "yf_langmd.mix" },
+            { "language.mix", "yf_language.mix" },
+            { "ares.mix", "yf_ares.mix" },
+            { "ra2md.csf", "yf_ra2md.csf" },
+            { "mapsmd03.mix", "yf_mapsmd03.mix" },
+        };
+        mode_pairs_apply(game_root, "YF", pairs, sizeof pairs / sizeof pairs[0]);
+    } else if (!strcmp(id, "ZB49")) {
+        static const char *pairs[][2] = {
+            { "expandmd02.mix", "zb_Expandmd02.mix" },
+            { "expandmd03.mix", "zb_Expandmd03.mix" },
+            { "expandmd98.mix", "zb_Expandmd98.mix" },
+            { "ecachemd01.mix", "zb_Ecachemd01.mix" },
+            { "ecachemd02.mix", "zb_Ecachemd02.mix" },
+            { "ecachemd03.mix", "zb_Ecachemd03.mix" },
+            { "ecachemd04.mix", "zb_Ecachemd04.mix" },
+            { "ecachemd05.mix", "zb_Ecachemd05.mix" },
+            { "ecachemd06.mix", "zb_Ecachemd06.mix" },
+            { "ecachemd07.mix", "zb_Ecachemd07.mix" },
+            { "multimd.mix", "zb_multimd.mix" },
+            { "langmd.mix", "zb_langmd.mix" },
+            { "language.mix", "zb_language.mix" },
+            { "ra2md.csf", "zb_ra2md.csf" },
+        };
+        mode_pairs_apply(game_root, "ZB49", pairs, sizeof pairs / sizeof pairs[0]);
+    }
+
+    /* Stock YR keeps its skirmish country flags in a hard-coded index
+     * table (slot 1 -> japi.pcx, slot 7 -> lati.pcx), and does not read the
+     * Ares-only File.Flag field.  Where we repurposed those slots for China,
+     * install a China flag for the same indexed lookup.  The direct file
+     * override takes precedence over any copy left in an older archive. */
+    if (!strcmp(id, "ZB49")) {
+        char flag_path[PATH_MAX];
+        snprintf(flag_path, sizeof flag_path, "%s/zb49_china_flag_43x21.pcx", game_root);
+        if (access(flag_path, R_OK) == 0) hle_file_override_set("japi.pcx", flag_path);
+    } else if (!strcmp(id, "DDLYGH") || !strcmp(id, "GH") || !strcmp(id, "TR")) {
+        /* These mods already had China at [Countries] slot 7 (Cuba's old
+         * slot); stock YR still draws Cuba's indexed flag lati.pcx. */
+        char flag_path[PATH_MAX];
+        snprintf(flag_path, sizeof flag_path, "%s/zb49_china_flag_43x21.pcx", game_root);
+        if (access(flag_path, R_OK) == 0) hle_file_override_set("lati.pcx", flag_path);
+    }
+
+    /* 尤里的复仇 uses the bundle's base expandmd01 rules as-is; YF ships its
+     * own expandmd01 carrying its rules. Everything else gets a merged
+     * expandmd01 snapshot. Reunion-based modes layer over the base repack's
+     * expandmd01; total conversions use a clean snapshot (or their own
+     * Expandmd01) so the repack's HD shell assets don't leak through. */
+    /* The bitmap font exists as a loose file in every mod's install; expose
+     * the full Chinese font so button labels never render as boxes. */
+    {
+        char font_path[PATH_MAX];
+        snprintf(font_path, sizeof font_path, "%s/game.fnt", game_root);
+        if (access(font_path, R_OK) == 0)
+            hle_file_override_set("game.fnt", font_path);
+    }
+
+    if (strcmp(id, "YR") != 0 && strcmp(id, "YF") != 0) {
+        char layer_paths[6][PATH_MAX];
+        const char *layers[6];
+        int nlayers = 0;
+        char cache[PATH_MAX], stamp[PATH_MAX];
+        snprintf(cache, sizeof cache, "%s", "");
+        snprintf(stamp, sizeof stamp, "%s", "");
         mode_cache_paths(id, cache, sizeof cache, stamp, sizeof stamp);
-        if (access(mode_path, R_OK) == 0) {
-            int ready = mode_merged_ready(base_path, mode_path, cache, stamp);
-            if (!ready && mode_build_merged(base_path, mode_path, cache)) {
-                mode_write_stamp(base_path, mode_path, stamp);
+#define MODE_ADD_LAYER(fname) do { \
+            if (nlayers < 6) { \
+                char *slot_ = layer_paths[nlayers]; \
+                snprintf(slot_, PATH_MAX, "%s/%s", game_root, (fname)); \
+                if (access(slot_, R_OK) == 0) { layers[nlayers] = slot_; nlayers++; } \
+                else \
+                    fprintf(stderr, "[mode] snapshot layer missing: %s\n", slot_); \
+            } \
+        } while (0)
+        char mode_file[64];
+        snprintf(mode_file, sizeof mode_file, "mode_%s.mix", id);
+        if (!stock_base) {
+            /* Reunion-based modes layer the mod rules over the repack's
+             * expandmd01 (which carries its UI/palette set). */
+            MODE_ADD_LAYER("expandmd01.mix");
+            MODE_ADD_LAYER(mode_file);
+        } else if (!strcmp(id, "TECH40")) {
+            MODE_ADD_LAYER("tech40_Expandmd01.mix");
+            MODE_ADD_LAYER(mode_file);
+        } else {
+            /* Clean snapshot: no repack HD shell assets leak into mods. */
+            if (!strcmp(id, "ZB49")) {
+                MODE_ADD_LAYER("zb_Expandmd01_plain.mix");
+                MODE_ADD_LAYER("zb_ra2md_plain.mix");
+            }
+            MODE_ADD_LAYER(mode_file);
+        }
+#undef MODE_ADD_LAYER
+        if (nlayers > 0) {
+            int ready = mode_merged_ready(layers, nlayers, cache, stamp);
+            if (!ready && mode_build_merged_layers(layers, nlayers, cache, id)) {
+                mode_write_stamp(layers, nlayers, stamp);
                 ready = 1;
-                fprintf(stderr, "[mode] merged %s into expandmd01 snapshot\n", id);
+                fprintf(stderr, "[mode] built expandmd01 snapshot for %s (%d layers)\n", id, nlayers);
             }
             if (ready && access(cache, R_OK) == 0)
                 hle_file_override_set("expandmd01.mix", cache);
@@ -462,6 +1030,9 @@ void hle_modeswitch_touch_up(int x, int y, int w, int h) {
             g_panel_open = 0;
             return;
         }
+        /* Keep what the outgoing mode wrote so the same setup comes back
+         * when it is selected again.  mode_settings_activate() restores it. */
+        mode_profile_save(current);
         if (mode_write(picked)) {
             snprintf(g_switched_label, sizeof g_switched_label, "%s", k_modes[row].label);
             g_restarting = 1;
@@ -768,4 +1339,17 @@ void hle_modeswitch_draw(struct SDL_Renderer *ren, int w, int h) {
         }
     }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+}
+
+/* Restrict loader compatibility fixes to Mental Omega. */
+int hle_mo_mode_active(void) {
+    char mode[32];
+    hle_mode_read(mode, sizeof mode);
+    return !strcmp(mode,"MO");
+}
+
+int hle_ddlygh_extra_country(void) {
+    char mode[32];
+    hle_mode_read(mode, sizeof mode);
+    return !strcmp(mode,"DDLYGH");
 }

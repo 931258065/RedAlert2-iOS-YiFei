@@ -184,11 +184,94 @@ static int screen_max_fps(void) {
     return (int)maxfps;
 }
 
+extern void hle_screen_pencil_hover_norm(float nx, float ny);
+extern void hle_screen_pencil_right_click(void);
+
+@interface RA2PencilHandler : NSObject <UIGestureRecognizerDelegate, UIPencilInteractionDelegate>
+@end
+
+@implementation RA2PencilHandler
+
+- (void)handleHover:(UIHoverGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan && gesture.state != UIGestureRecognizerStateChanged) return;
+    UIView *view = gesture.view;
+    if (!view) return;
+    CGRect bounds = view.bounds;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return;
+    CGPoint p = [gesture locationInView:view];
+    float nx = (float)((p.x - bounds.origin.x) / bounds.size.width);
+    float ny = (float)((p.y - bounds.origin.y) / bounds.size.height);
+    hle_screen_pencil_hover_norm(nx, ny);
+}
+
+- (void)pencilInteractionDidTap:(UIPencilInteraction *)interaction {
+    (void)interaction;
+    hle_screen_pencil_right_click();
+}
+
+- (void)pencilInteraction:(UIPencilInteraction *)interaction
+           didReceiveTap:(UIPencilInteractionTap *)tap API_AVAILABLE(ios(17.5)) {
+    (void)interaction; (void)tap;
+    hle_screen_pencil_right_click();
+}
+
+- (void)pencilInteraction:(UIPencilInteraction *)interaction
+       didReceiveSqueeze:(UIPencilInteractionSqueeze *)squeeze API_AVAILABLE(ios(17.5)) {
+    (void)interaction;
+    /* Pencil Pro: squeeze ends -> right click / cancel, matching double-tap. */
+    if (squeeze.phase == UIPencilInteractionPhaseEnded) hle_screen_pencil_right_click();
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    (void)a; (void)b;
+    return YES;
+}
+
+@end
+
+static RA2PencilHandler *g_pencil_handler = nil;
+
+static void install_pencil_support(UIWindow *win) {
+    if (!win) return;
+    UIView *host = win.rootViewController.view ?: win;
+    if (!host) return;
+    if (@available(iOS 13.4, *)) {
+        if (!g_pencil_handler) g_pencil_handler = [[RA2PencilHandler alloc] init];
+        BOOL hasHover = NO;
+        for (UIGestureRecognizer *g in host.gestureRecognizers) {
+            if ([g isKindOfClass:[UIHoverGestureRecognizer class]]) { hasHover = YES; break; }
+        }
+        if (!hasHover) {
+            UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:g_pencil_handler action:@selector(handleHover:)];
+            hover.delegate = g_pencil_handler;
+            hover.allowedTouchTypes = @[ @(UITouchTypePencil) ];
+            hover.cancelsTouchesInView = NO;
+            hover.delaysTouchesBegan = NO;
+            hover.delaysTouchesEnded = NO;
+            [host addGestureRecognizer:hover];
+        }
+    }
+    if (@available(iOS 12.1, *)) {
+        if (!g_pencil_handler) g_pencil_handler = [[RA2PencilHandler alloc] init];
+        BOOL hasPencil = NO;
+        for (id<UIInteraction> i in host.interactions) {
+            if ([i isKindOfClass:[UIPencilInteraction class]]) { hasPencil = YES; break; }
+        }
+        if (!hasPencil) {
+            UIPencilInteraction *pencil = [[UIPencilInteraction alloc] init];
+            pencil.delegate = g_pencil_handler;
+            [host addInteraction:pencil];
+        }
+    }
+    fprintf(stderr, "[ios_display] Apple Pencil support installed (hover pointer; double-tap/squeeze right click) on %p\n", (void *)host);
+}
+
 static void enable_promotion(void) {
     UIWindow *win = get_key_window();
     if (!win) return;
     int fps = screen_max_fps();
-    fprintf(stderr, "[ios_display] promotion refresh %d Hz (screen max %.0f)\n", fps, win.screen.maximumFramesPerSecond);
+    fprintf(stderr, "[ios_display] promotion refresh %d Hz (screen max %.0f)\n", fps, (double)win.screen.maximumFramesPerSecond);
 }
 
 void ios_display_init(void *sdl_window) {
@@ -202,8 +285,10 @@ void ios_display_init(void *sdl_window) {
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         enable_promotion();
+        install_pencil_support(g_sdl_window ?: get_key_window());
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             enable_promotion();
+            install_pencil_support(g_sdl_window ?: get_key_window());
         });
     });
 

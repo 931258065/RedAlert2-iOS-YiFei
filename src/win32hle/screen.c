@@ -18,11 +18,13 @@
 #define _GNU_SOURCE
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <mach-o/dyld.h>
 #endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <pthread.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -379,6 +381,129 @@ static inline int is_touch_hud_active(void) { return 0; }
 static inline int modeswitch_available(void) { return 0; }
 #endif
 
+/* ---- YiFei original-port signature ----
+ * Drawn by the native renderer (not by game/mod files), so a repackaged IPA
+ * cannot remove it by editing mix/ini data. The Info.plist marker is checked
+ * at runtime too: if someone strips the credit from the bundle, the watermark
+ * switches to the warning wording. */
+static TTF_Font *g_brand_font, *g_brand_sub_font;
+static int g_brand_font_px, g_brand_sub_px;
+static SDL_Texture *g_brand_tex, *g_brand_sub_tex;
+static int g_brand_tw, g_brand_th, g_brand_sw, g_brand_sh;
+static int g_brand_cache_tampered = -1, g_brand_cache_main = -1;
+
+static int brand_integrity_ok(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached == 0;
+    cached = 1;                                          /* 1 = signature missing/modified */
+#if defined(__APPLE__) && (TARGET_OS_IPHONE)
+    char exe[4096];
+    uint32_t sz = sizeof exe;
+    int got = _NSGetExecutablePath(exe, &sz);
+    if (got == 0) {
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            char plist[4300];
+            snprintf(plist, sizeof plist, "%s/Info.plist", exe);
+            FILE *f = fopen(plist, "rb");
+            if (f) {
+                char buf[32768];
+                size_t n = fread(buf, 1, sizeof buf - 1, f);
+                fclose(f);
+                /* Info.plist in the bundle is a binary plist: scan raw bytes,
+                 * not a C string (it contains NULs before the values). */
+                static const char marker[] = "YiFei-Original-Port-2026";
+                if (n >= sizeof(marker) - 1 &&
+                    memmem(buf, n, marker, sizeof(marker) - 1) &&
+                    memmem(buf, n, "YiFei", 5)) cached = 0;
+            }
+        }
+    }
+    if (cached != 0)
+        fprintf(stderr, "[brand] Info.plist signature missing or modified\n");
+    fprintf(stderr, "[brand] %s\n", cached == 0 ? "YiFei original port signature OK" : "WARNING: YiFei signature missing/modified");
+#else
+    cached = 0;
+#endif
+    return cached == 0;
+}
+
+static SDL_Texture *brand_make_tex(const char *txt, int px, TTF_Font **font, int *cur_px, int *out_w, int *out_h) {
+    if (!(TTF_WasInit() || TTF_Init() == 0)) return NULL;
+    if (!*font || *cur_px != px) {
+        const char *path = hle_font_file("MS Sans Serif", 0, 0);
+        if (!path) return NULL;
+        if (*font) TTF_CloseFont(*font);
+        *font = TTF_OpenFont(path, px);
+        *cur_px = px;
+        if (!*font) return NULL;
+    }
+    SDL_Surface *s = TTF_RenderUTF8_Blended(*font, txt, (SDL_Color){ 255, 255, 255, 255 });
+    if (!s) return NULL;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(g_ren, s);
+    *out_w = s->w, *out_h = s->h;
+    SDL_FreeSurface(s);
+    return t;
+}
+
+static void brand_draw_one(SDL_Renderer *ren, SDL_Texture *t, int tw, int th, int x, int y,
+                           Uint8 r, Uint8 g, Uint8 b, Uint8 a, int outline) {
+    if (!t) return;
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    if (outline > 0) {
+        static const int dirs[8][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+                                        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } };
+        SDL_SetTextureColorMod(t, 110, 0, 0);
+        SDL_SetTextureAlphaMod(t, 235);
+        for (int i = 0; i < 8; i++) {
+            SDL_Rect o = { x + dirs[i][0] * outline, y + dirs[i][1] * outline, tw, th };
+            SDL_RenderCopy(ren, t, NULL, &o);
+        }
+        SDL_SetTextureColorMod(t, 0, 0, 0);
+        SDL_SetTextureAlphaMod(t, 255);
+        for (int i = 0; i < 4; i++) {
+            SDL_Rect o = { x + dirs[i][0] * (outline + 1), y + dirs[i][1] * (outline + 1), tw, th };
+            SDL_RenderCopy(ren, t, NULL, &o);
+        }
+    }
+    SDL_SetTextureColorMod(t, r, g, b);
+    SDL_SetTextureAlphaMod(t, a);
+    SDL_Rect dst = { x, y, tw, th };
+    SDL_RenderCopy(ren, t, NULL, &dst);
+    SDL_SetTextureColorMod(t, 255, 255, 255);
+    SDL_SetTextureAlphaMod(t, 255);
+}
+
+static void brand_draw(SDL_Renderer *ren, int ww, int wh) {
+    if (!ren) return;
+    int ok = brand_integrity_ok();
+    int main_menu = (hle_active_dialog_resource && hle_active_dialog_resource() == 0xE2);
+    int px = main_menu ? wh / 13 : wh / 34;
+    if (px < 22) px = 22;
+    if (px > 150) px = 150;
+    int subpx = px / 3;
+    if (subpx < 11) subpx = 11;
+    if (px != g_brand_font_px || subpx != g_brand_sub_px || ok != (g_brand_cache_tampered == 0) || main_menu != g_brand_cache_main || !g_brand_tex) {
+        if (g_brand_tex) { SDL_DestroyTexture(g_brand_tex); g_brand_tex = NULL; }
+        if (g_brand_sub_tex) { SDL_DestroyTexture(g_brand_sub_tex); g_brand_sub_tex = NULL; }
+        g_brand_tex = brand_make_tex(ok ? "YiFei" : "YiFei ORIGINAL", px, &g_brand_font, &g_brand_font_px, &g_brand_tw, &g_brand_th);
+        g_brand_sub_tex = brand_make_tex(ok ? "iOS PORT · ORIGINAL BY YIFEI" : "UNAUTHORIZED CREDIT MODIFICATION", subpx,
+                                         &g_brand_sub_font, &g_brand_sub_px, &g_brand_sw, &g_brand_sh);
+        g_brand_cache_tampered = ok ? 0 : 1;
+        g_brand_cache_main = main_menu;
+    }
+    int x = ww / 55;
+    int y = wh - g_brand_th - g_brand_sh - wh / 16 - 8;
+    if (y < 8) y = 8;
+    int outline = px / 12;
+    if (outline < 2) outline = 2;
+    brand_draw_one(ren, g_brand_tex, g_brand_tw, g_brand_th, x, y, 255, ok ? 255 : 210, ok ? 255 : 210, 245, outline);
+    if (g_brand_sub_tex)
+        brand_draw_one(ren, g_brand_sub_tex, g_brand_sw, g_brand_sh, x + 2, y + g_brand_th + 2,
+                       ok ? 255 : 255, ok ? 230 : 190, ok ? 230 : 190, 225, 1);
+}
+
 /* Short click feedback shown at the virtual pointer for left / right click. */
 static int g_fb_x, g_fb_y;
 static uint32_t g_fb_until = 0;
@@ -564,6 +689,7 @@ static void present(void) {
         if (modeswitch_available())
             hle_modeswitch_draw(g_ren, ww, wh);
 #endif
+        brand_draw(g_ren, ww, wh);
     }
     if (g_fb_until && g_ren) {
         if (hle_ticks_ms() < g_fb_until) {
@@ -1211,6 +1337,58 @@ void hle_screen_pump(void) {
     }
 
     uint32_t now = hle_ticks_ms();
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    /* Opt-in simulator regression input, in game coordinates. */
+    static uint32_t next_poll;
+    static char script[4096];
+    static int initialized;
+    if (!initialized) {
+        const char *home = getenv("HOME");
+        if (home && getenv("RA2_TEST_INPUT"))
+            snprintf(script, sizeof script, "%s/Documents/hjtest", home);
+        initialized = 1;
+    }
+    if (script[0] && now >= next_poll) {
+        next_poll = now + 60;
+        FILE *in = fopen(script, "r");
+        if (in) {
+            int x, y, action;
+            int ok = fscanf(in, "%d %d %d", &action, &x, &y);
+            fclose(in);
+            remove(script);
+            if (ok == 3) {
+                /* Simulator only. Screen fractions in ten-thousandths, using
+                 * the normal SDL touch path and actual time between events. */
+                if ((action == 9 || action == 10) && x >= 0 && x <= 10000 &&
+                    y >= 0 && y <= 10000) {
+                    SDL_Event ev = {0};
+                    ev.type = action == 9 ? SDL_FINGERDOWN : SDL_FINGERUP;
+                    ev.tfinger.fingerId = 9001;
+                    ev.tfinger.touchId = 9001;
+                    ev.tfinger.x = x / 10000.0f;
+                    ev.tfinger.y = y / 10000.0f;
+                    SDL_PushEvent(&ev);
+                } else if (action == 8) {
+                    extern void hj_picker_probe(int,int);
+                    hj_picker_probe(x,y);
+                } else if (action == 7) {
+                    hle_cheats_touch_up(x,y);
+                } else if ((action == 5 || action == 6) && g_ren) {
+                    int rw, rh;
+                    if (!SDL_GetRendererOutputSize(g_ren, &rw, &rh) &&
+                        hle_cheats_touch_down(x, y, rw, rh) && action == 5)
+                        hle_cheats_touch_up(x, y);
+                } else if (action == 3 || action == 4) {
+                    hle_input_key(action == 3, x, scan_from_vk(x));
+                } else if (action >= 0 && action <= 2) {
+                    pointer_set_game(x,y);
+                    hle_input_mouse(action == 0 ? WM_MOUSEMOVE :
+                                    action == 1 ? WM_LBUTTONDOWN : WM_LBUTTONUP,x,y);
+                }
+            }
+        }
+    }
+#endif
     if (g_ctrl_release_tick && now >= g_ctrl_release_tick) {
         g_ctrl_release_tick = 0;
         hle_input_key(0, VK_CONTROL, 29);
@@ -1292,9 +1470,13 @@ void hle_screen_pump(void) {
             to_game_touch(px, py, &gx, &gy);
             MobileTouchGestureOutput out;
             MobileTouchGesture_Begin(&g_touch_gesture, (int64_t)e.tfinger.fingerId, gx, gy, hle_ticks_ms(), &out);
-            if (was_coasting) {
-                MobileTouchGesture_CancelTap(&g_touch_gesture);
-            }
+            if (g_touch_gesture.primary_finger == (int64_t)e.tfinger.fingerId)
+                g_touch_gesture.sidebar_down_ms = e.tfinger.timestamp;
+            /* Scores have no contextual right-click. Keep slower taps as clicks. */
+            if (hle_active_dialog_resource && hle_active_dialog_resource() == 0x108)
+                g_touch_gesture.score_tap = 1;
+            else
+                MobileTouchGesture_TargetToolbar(&g_touch_gesture, hud_active, g_src_w, was_coasting);
             process_gesture_output(&out);
             if (g_touch_gesture.pan_active && g_two_f1 < 0) two_gesture_begin(rw, rh);
             break;
@@ -1389,7 +1571,14 @@ void hle_screen_pump(void) {
             to_game_touch(px, py, &gx, &gy);
             MobileTouchGestureOutput out;
             int was_pan = g_touch_gesture.pan_active;
-            MobileTouchGesture_End(&g_touch_gesture, fid, gx, gy, &out);
+            int production = g_touch_gesture.sidebar_button &&
+                             g_touch_gesture.start_y >= 228 &&
+                             g_touch_gesture.start_y < g_src_h - 48;
+            MobileTouchGesture_EndAt(&g_touch_gesture, fid, gx, gy, e.tfinger.timestamp, &out);
+            if (production && out.count == 3 &&
+                (out.events[1].type == MOBILE_TOUCH_LEFT_DOWN ||
+                 out.events[1].type == MOBILE_TOUCH_RIGHT_DOWN))
+                hle_cheats_manual_production();
             process_gesture_output(&out);
             if (was_pan) two_gesture_reset();
             /* Park the pointer just inside the border so letting go at an edge
@@ -1520,6 +1709,31 @@ void hle_screen_text_input_start(int gx, int gy, int gw, int gh) {
 #if defined(__IPHONEOS__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     ios_display_show_keyboard(rx, ry, rw, rh);
 #endif
+}
+
+void hle_screen_pencil_hover_norm(float nx, float ny) {
+    if (!g_win) return;
+    if (nx < 0.0f) nx = 0.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    int ww = 1280, wh = 960;
+    SDL_GetWindowSize(g_win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return;
+    int px = (int)(nx * (float)ww);
+    int py = (int)(ny * (float)wh);
+    int gx, gy;
+    to_game_touch(px, py, &gx, &gy);
+    pointer_move_to(gx, gy);
+}
+
+void hle_screen_pencil_right_click(void) {
+    if (!g_win) return;
+    pointer_ensure();
+    int gx = g_pointer_gx, gy = g_pointer_gy;
+    hle_input_mouse(WM_RBUTTONDOWN, gx, gy);
+    show_click_feedback(gx, gy, 1);
+    hle_input_mouse(WM_RBUTTONUP, gx, gy);
 }
 
 void hle_screen_text_input_stop(void) {

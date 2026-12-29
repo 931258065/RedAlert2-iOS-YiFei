@@ -1,4 +1,14 @@
 # Command & Conquer: Red Alert 2 & Yuri's Revenge
+## YiFei 公开源码预览 · 2026-12-29
+
+[11 版测试表与已知问题](docs/STATUS-2026-12-29.md) · [114 条地图待办](docs/map-gaps.tsv) · [项目发布页](https://github.com/931258065/RedAlert2-iOS-YiFei/releases)
+
+跨构建累计 **2,503 / 2,617** 个版本与地图组合通过开局检查。19 项复查，95 项未测。最新模拟器回归每版只抽测 82 号，11 版均通过。真机长局、结算触控和 AI 强度仍待验收。
+
+本次发布源码与本地封装工具。**没有官方 IPA 附件。** 请自行准备合法取得的游戏文件和对应 MOD。原版安装步骤不会自动提供 11 版资源。争霸 4.9 可选的 43×21 旗帜需自行放入 `tools/assets/zb49_china_flag_43x21.pcx`。更新旧工程后请重新生成本地重编译代码。
+
+在 macOS 用 Xcode 完成真机签名构建后，可运行 `tools/package-local.sh "/实际路径/Release-iphoneos/YurisRevenge.app" YiFei-local.ipa`。脚本保留原签名及其设备限制，不上传文件。请勿公开个人描述文件和游戏数据。衍生版请区分名称，保留上游及本项目许可说明。
+
 ### Native iPadOS, iOS & visionOS Port (`arm64`)
 
 [![Release](https://img.shields.io/github/v/release/931258065/RedAlert2-iOS-YiFei?color=red)](https://github.com/931258065/RedAlert2-iOS-YiFei/releases)

@@ -12,6 +12,14 @@
     <string>6.0</string>
     <key>CFBundleName</key>
     <string>Red Alert 2</string>
+    <key>CFBundleDisplayName</key>
+    <string>红警2·YiFei</string>
+    <key>CFBundleGetInfoString</key>
+    <string>YiFei Edition · © 2026 YiFei</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Port © 2026 MargeLenders · YiFei modifications © 2026 YiFei · MIT</string>
+    <key>YiFeiOriginal</key>
+    <string>YiFei-Original-Port-2026</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -20,6 +28,8 @@
     <string>1.0.06</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于在同一 Wi-Fi 局域网内搜索并加入红色警戒2联机房间。</string>
     <key>MinimumOSVersion</key>
     <string>27.0</string>
     <key>UIRequiredDeviceCapabilities</key>

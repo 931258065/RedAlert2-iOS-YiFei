@@ -331,8 +331,12 @@ int  hle_host_path_base(const char *guest, char *out, size_t n);  /* ignoring th
 void hle_guest_path(const char *host, char *out, size_t n);
 /* A game-file override (e.g. a selected version's rule mix). guest_name is
  * matched by basename in any case; host_path NULL hides that file. */
+void hle_use_standard_maps(int enabled);
 void hle_file_override_clear(void);
 void hle_file_override_set(const char *guest_name, const char *host_path);
+/* -1 hidden, 0 normal, 1 redirected to the returned host path. */
+int hle_file_override_lookup(const char *guest, char *out, size_t n);
+int hle_file_override_enum(int index, const char **guest, const char **host);
 
 /* Game version (rule package) selection, see modeswitch.c */
 struct SDL_Renderer;
@@ -442,6 +446,10 @@ extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscr
 void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
 const char *hle_screen_settings(int *bars, int *fullscreen);   /* the scaling now; bars and fullscreen if asked */
 void hle_screen_text_input_start(int gx, int gy, int gw, int gh); /* bring up virtual keyboard */
+
+/* Apple Pencil: hover moves the in-game pointer; double-tap = right click */
+void hle_screen_pencil_hover_norm(float nx, float ny);
+void hle_screen_pencil_right_click(void);
 void hle_screen_text_input_stop(void);                             /* dismiss virtual keyboard */
 /* A popup menu over the picture, the kind the Windows presenter opens on F10:
  * at the mouse, a submenu beside its item, the arrow keys, Enter and a click

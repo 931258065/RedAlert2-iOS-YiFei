@@ -44,6 +44,8 @@ typedef struct {
     int two_finger_panned;
     int moved;
     int long_press_armed;
+    int score_tap;
+    int sidebar_button;
     int box_select_active;
     int swallow_active;
     int64_t swallow_finger;
@@ -56,6 +58,7 @@ typedef struct {
     int secondary_last_x;
     int secondary_last_y;
     uint32_t down_tick;
+    uint32_t sidebar_down_ms;
 } MobileTouchGesture;
 
 static inline int MobileTouchGesture_Abs(int value) {
@@ -89,6 +92,8 @@ static inline void MobileTouchGesture_Add(
 
 static inline void MobileTouchGesture_ResetState(MobileTouchGesture *touch) {
     touch->primary_active = 0;
+    touch->score_tap = 0;
+    touch->sidebar_button = 0;
     touch->secondary_active = 0;
     touch->pan_active = 0;
     touch->two_finger_panned = 0;
@@ -117,6 +122,16 @@ static inline void MobileTouchGesture_CancelTap(MobileTouchGesture *touch) {
         touch->moved = 1;
         touch->long_press_armed = 0;
     }
+}
+
+/* Repair/sell toolbar taps should survive a camera fling and a small
+ * finger drift. Keep the original target so drift cannot select Sell. */
+static inline void MobileTouchGesture_TargetToolbar(MobileTouchGesture *touch,
+        int battle, int width, int coasting) {
+    if (!touch->primary_active || touch->pan_active) return;
+    touch->sidebar_button = battle && width>=640 && touch->start_x>=width-168 &&
+        touch->start_x<width && touch->start_y>=160;
+    if (coasting && !touch->sidebar_button) MobileTouchGesture_CancelTap(touch);
 }
 
 static inline void MobileTouchGesture_NotifyPan(MobileTouchGesture *touch) {
@@ -165,6 +180,9 @@ static inline void MobileTouchGesture_Begin(
     touch->last_x = x;
     touch->last_y = y;
     touch->down_tick = tick;
+    touch->sidebar_down_ms = tick;
+    touch->score_tap = 0;
+    touch->sidebar_button = 0;
     touch->moved = 0;
     touch->long_press_armed = 0;
     touch->box_select_active = 0;
@@ -211,7 +229,7 @@ static inline void MobileTouchGesture_Move(
             return;   /* still a tap; ignore finger jitter */
         }
         touch->moved = 1;
-        if (touch->long_press_armed) {
+        if (touch->long_press_armed && !touch->sidebar_button) {
             /* Long press then drag: start a rubber-band selection at the
              * original touch-down point. */
             touch->box_select_active = 1;
@@ -231,18 +249,23 @@ static inline void MobileTouchGesture_Move(
     MobileTouchGesture_Add(out, MOBILE_TOUCH_MOUSE_MOVE, x, y, 0);
 }
 
+enum { MOBILE_HOLD_MS = 350 };
+
 static inline void MobileTouchGesture_Update(
     MobileTouchGesture *touch,
     uint32_t tick,
     MobileTouchGestureOutput *out)
 {
-    static const uint32_t long_press_ms = 350;
+
 
     MobileTouchGesture_ClearOutput(out);
     if (!touch) return;
     if (!touch->primary_active || touch->pan_active || touch->box_select_active) return;
-    if (touch->moved || touch->long_press_armed) return;
-    if ((uint32_t)(tick - touch->down_tick) < long_press_ms) return;
+    /* Repair, sell and tab controls are toggles. Only production
+     * icons below them need a held tap to cancel a queue item. */
+    if (touch->sidebar_button && touch->start_y < 228) return;
+    if (touch->score_tap || touch->moved || touch->long_press_armed) return;
+    if ((uint32_t)(tick - touch->down_tick) < MOBILE_HOLD_MS) return;
 
     /* Arm long press; release without moving gives a right click, moving
      * starts box selection. */
@@ -301,6 +324,10 @@ static inline void MobileTouchGesture_End(
         return;
     }
 
+    if (!touch->moved && (touch->sidebar_button || touch->score_tap)) {
+        if (MobileTouchGesture_MovedPastSlop(touch,x,y)) touch->moved=1;
+        else { x=touch->start_x; y=touch->start_y; }
+    }
     if (!touch->moved) {
         if (touch->long_press_armed) {
             touch->last_x = x;
@@ -318,6 +345,17 @@ static inline void MobileTouchGesture_End(
     }
     /* Drag hover: lifting the finger does not click. */
     MobileTouchGesture_ResetState(touch);
+}
+
+/* SDL may deliver down and up in one frame. Use event time for sidebar taps. */
+static inline void MobileTouchGesture_EndAt(MobileTouchGesture *touch,
+        int64_t finger, int x, int y, uint32_t event_ms, MobileTouchGestureOutput *out) {
+    if (touch && touch->sidebar_button && touch->primary_active &&
+        touch->primary_finger == finger && !touch->pan_active && !touch->moved) {
+        touch->long_press_armed = touch->start_y >= 228 &&
+            (uint32_t)(event_ms - touch->sidebar_down_ms) >= MOBILE_HOLD_MS;
+    }
+    MobileTouchGesture_End(touch, finger, x, y, out);
 }
 
 static inline int MobileTouchGesture_IsPanFinger(const MobileTouchGesture *touch, int64_t finger) {

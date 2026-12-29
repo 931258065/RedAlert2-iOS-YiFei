@@ -91,10 +91,26 @@ static void ipx_to_host(const uint8_t *g, struct sockaddr_in *h, int any) {
     memcpy(&h->sin_port, g + 12, 2);
     if (!any) memcpy(&h->sin_addr, g + 6, 4);
 }
+static void ipx_local_ipv4(uint8_t out[4]) {
+    struct ifaddrs *ifs = NULL;
+    int found = 0;
+    out[0] = 127, out[1] = 0, out[2] = 0, out[3] = 1;
+    if (getifaddrs(&ifs) != 0) return;
+    for (int pass = 0; pass < 2 && !found; pass++) {
+        for (struct ifaddrs *i = ifs; i && !found; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+            if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+            if (pass == 0 && strncmp(i->ifa_name, "en", 2) != 0) continue;
+            memcpy(out, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, 4);
+            found = 1;
+        }
+    }
+    freeifaddrs(ifs);
+}
 static void ipx_to_guest(const struct sockaddr_in *h, uint8_t *g, int self) {
     memset(g, 0, 14);
     g[0] = AF_IPX_WIN;
-    if (self) g[11] = 1;                                 /* our own node: 00:00:00:00:00:01 */
+    if (self) ipx_local_ipv4(g + 6);                     /* our own node: this iPad's IPv4 */
     else memcpy(g + 6, &h->sin_addr, 4);                 /* a sender's: its address, then 00 00 */
     memcpy(g + 12, &h->sin_port, 2);
 }
@@ -127,6 +143,7 @@ static void w_socket(void) {                             /* (af, type, protocol)
 #ifdef SO_NOSIGPIPE
     if (fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
 #endif
+    if (ipx && fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one); }
     if (fd < 0 || fd >= 0x10000) { if (fd >= 0) close(fd); g_wsa_error = wsa_errno(errno); RET(INVALID_SOCKET, 3); }
     if (ipx) g_ipx[fd >> 3] |= (uint8_t)(1 << (fd & 7));
     else g_ipx[fd >> 3] &= (uint8_t)~(1 << (fd & 7));
@@ -154,16 +171,67 @@ static void w_connect(void) {
 }
 static void w_listen(void) { if (listen(fd_of(A32(0)), (int)A32(1)) != 0) FAIL(2); RET(0, 2); }
 static int nettrace(void) { static int on = -1; if (on < 0) on = getenv("HLE_NETTRACE") != NULL; return on; }
+/* iOS refuses an actual broadcast/multicast send without the managed
+ * multicast entitlement. IPX discovery is a broadcast to port 5000, so when
+ * the kernel rejects it, fan the same datagram out as unicast to the local
+ * subnet instead; peer replies then come back by unicast. */
+static int is_bcast_addr(uint32_t s_addr) {
+    return s_addr == 0xFFFFFFFFu || (s_addr & 0xFFu) == 0xFFu;
+}
+static int ipx_broadcast_fanout(int fd, const uint8_t *buf, size_t len, uint16_t port) {
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) return 0;
+    int sent = 0;
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        uint32_t ip = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+        if (mask == 0 || mask == 0xFFFFFFFFu) continue;
+        uint32_t hostbits = ~mask;
+        uint32_t first, last;
+        if (hostbits > 1023u) {                          /* keep a /16+ to the local /24 */
+            uint32_t p = ip & 0xFFFFFF00u;
+            first = p | 1u;
+            last = p | 254u;
+        } else {
+            uint32_t net = ip & mask;
+            first = net + 1u;
+            last = (net | hostbits) - 1u;
+        }
+        for (uint32_t h = first; h <= last && h >= first; h++) {
+            if (h == ip) continue;
+            struct sockaddr_in to;
+            memset(&to, 0, sizeof to);
+            to.sin_family = AF_INET;
+            to.sin_port = htons(port);
+            to.sin_addr.s_addr = htonl(h);
+            if (sendto(fd, buf, len, MSG_NOSIGNAL, (struct sockaddr *)&to, sizeof to) > 0) sent++;
+            if (h == 0xFFFFFFFFu) break;
+        }
+    }
+    freeifaddrs(ifs);
+    return sent;
+}
 static void w_sendto(void) {                             /* (s, buf, len, flags, to, tolen) */
     struct sockaddr_in a;
     ssize_t n;
+    int fd = fd_of(A32(0));
     if (A32(4)) {
-        if (is_ipx(fd_of(A32(0)))) ipx_to_host((const uint8_t *)APTR(4), &a, 0);
+        int ipx = is_ipx(fd);
+        if (ipx) ipx_to_host((const uint8_t *)APTR(4), &a, 0);
         else to_host((const uint8_t *)APTR(4), &a);
-        n = sendto(fd_of(A32(0)), APTR(1), A32(2), MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof a);
+        n = sendto(fd, APTR(1), A32(2), MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof a);
+        if (n < 0 && ipx && is_bcast_addr(a.sin_addr.s_addr)) {
+            int fan = ipx_broadcast_fanout(fd, (const uint8_t *)APTR(1), A32(2), ntohs(a.sin_port));
+            if (fan > 0) {
+                if (nettrace()) fprintf(stderr, "[net] broadcast blocked (%s), unicast fanout to %d hosts\n", strerror(errno), fan);
+                n = (ssize_t)A32(2);
+            }
+        }
         if (nettrace()) fprintf(stderr, "[net] sendto %s:%u %u bytes -> %d%s\n", inet_ntoa(a.sin_addr), ntohs(a.sin_port), A32(2), (int)n, n < 0 ? strerror(errno) : "");
     }
-    else n = send(fd_of(A32(0)), APTR(1), A32(2), MSG_NOSIGNAL);
+    else n = send(fd, APTR(1), A32(2), MSG_NOSIGNAL);
     if (n < 0) FAIL(6);
     RET((uint32_t)n, 6);
 }

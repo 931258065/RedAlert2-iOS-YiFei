@@ -30,6 +30,8 @@
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <TargetConditionals.h>
+#include <dlfcn.h>
+#include <sys/ucontext.h>
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 #include <SDL_main.h>
 #include "ios_display_bridge.h"
@@ -129,6 +131,10 @@ static const uint8_t CLSID_Blowfish[16] = { 0x10, 0xAD, 0x40, 0x14, 0xA8, 0x6A, 
 uint32_t ra2_blowfish_create(const uint8_t *iid, uint32_t *out);
 
 /* ---- faults and the watchdog ---------------------------------------------- */
+/* On physical iOS devices let the OS capture the original fault and
+ * symbolicate the failing thread. The simulator keeps guest diagnostics. */
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE || TARGET_OS_SIMULATOR
+#define HJ_GUEST_FAULT_HANDLER 1
 static void report(const char *why) {
     fprintf(stderr, "\n=== %s ===\n  in lifted sub_%08X, last import %s\n", why, g_cur_func,
             g_cur_import ? g_cur_import : "(none)");
@@ -152,9 +158,30 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     char why[96];
     snprintf(why, sizeof why, "fault: signal %d, address %p", sig, si->si_addr);
     report(why);
+    {
+        uintptr_t gva = (uintptr_t)si->si_addr - (uintptr_t)g_mem_base;
+        fprintf(stderr, "  guest fault address 0x%08lX (mem base 0x%08lX)\n",
+                (unsigned long)gva, (unsigned long)(uintptr_t)g_mem_base);
+#if defined(__APPLE__) && defined(__arm64__)
+        if (uc) {
+            uintptr_t pc = ((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+            Dl_info di;
+            if (dladdr((void *)pc, &di)) {
+                fprintf(stderr, "  host pc 0x%lX base 0x%lX sym %s\n",
+                        (unsigned long)pc, (unsigned long)(uintptr_t)di.dli_fbase,
+                        di.dli_sname ? di.dli_sname : "?");
+            } else {
+                fprintf(stderr, "  host pc 0x%lX\n", (unsigned long)pc);
+            }
+
+        }
+#endif
+    }
     fflush(stderr);
     _exit(3);
 }
+
+#endif
 
 static void *watchdog(void *arg) {
     (void)arg;
@@ -450,6 +477,54 @@ static uint32_t exe_stamp(const char *path) {
     return nt && nt < sizeof head - 12 ? *(const uint32_t *)(head + nt + 8) : 0;
 }
 
+/* "快速游戏" (Short Game) ends every skirmish three seconds in on this port:
+ * the game counts houses without buildings as defeated at match start, before
+ * the AI has deployed its MCV. Keep the checkbox off by default so matches
+ * actually run. */
+static void ensure_skirmish_defaults(void) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/Documents/RA2MD.ini", home);
+    if (access(path, R_OK) != 0) {
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "[Skirmish]\r\nShortGame=no\r\n");
+            fclose(f);
+        }
+        return;
+    }
+    FILE *in = fopen(path, "r");
+    if (!in) return;
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *out = fopen(tmp, "w");
+    if (!out) { fclose(in); return; }
+    char line[512];
+    int in_sk = 0, changed = 0;
+    while (fgets(line, sizeof line, in)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') {
+            in_sk = !strncasecmp(p, "[Skirmish]", 10) &&
+                    (p[10] == ']' || p[10] == '\r' || p[10] == '\n');
+        } else if (in_sk && !strncasecmp(p, "ShortGame=", 10) &&
+                   !strncasecmp(p + 10, "yes", 3)) {
+            fputs("ShortGame=no", out);
+            if (strchr(line, '\n')) fputc('\n', out);
+            changed = 1;
+            continue;
+        }
+        fputs(line, out);
+    }
+    fclose(in);
+    fclose(out);
+    if (changed) rename(tmp, path);
+    else remove(tmp);
+#endif
+}
+
 int main(int argc, char **argv) {
     const char *game = "game";
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
@@ -581,6 +656,7 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);           /* a recorder whose ffmpeg went away gets an error, not a signal */
+#ifdef HJ_GUEST_FAULT_HANDLER
     {   /* faults report on their own stack: a guest stack overflow is one */
         static uint8_t alt[1 << 16];
         stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
@@ -594,6 +670,7 @@ int main(int argc, char **argv) {
         sigaction(SIGFPE, &sa, NULL);
         sigaction(SIGILL, &sa, NULL);
     }
+#endif
 
     win32hle_register(g_ra2_shims);    /* first: the game's own answers win */
     recomp_host_init();
@@ -621,6 +698,7 @@ int main(int argc, char **argv) {
     }
     if (chdir(game_full) != 0) { fprintf(stderr, "cannot enter %s\n", game_full); return 1; }
     hle_mode_apply_overrides(game_full);
+    ensure_skirmish_defaults();
     {   /* ra2.ini, then the command line */
         char scale[32] = "sharp";
         int bars = 1, full = 0;

@@ -82,7 +82,7 @@ static int join_component(char *out, size_t n, const char *comp, size_t clen) {
 static char *g_overlay_base, *g_overlay;
 
 /* ---- per-file overrides (the chosen game version's rule mixes) ---- */
-#define MAX_FILE_OVERRIDES 16
+#define MAX_FILE_OVERRIDES 64
 static struct {
     char guest[96];
     char host[1024];
@@ -94,12 +94,40 @@ void hle_file_override_clear(void) {
     g_nfovr = 0;
 }
 
+/* Enumerate the visible overrides so FindFirstFileA lets the engine's MIX
+ * scanner discover virtual files (expandmd11..16 etc.). */
+int hle_file_override_enum(int index, const char **guest, const char **host) {
+    int k = 0;
+    for (int i = 0; i < g_nfovr; i++) {
+        if (g_fovr[i].hidden) continue;
+        if (k == index) {
+            if (guest) *guest = g_fovr[i].guest;
+            if (host) *host = g_fovr[i].host;
+            return 1;
+        }
+        k++;
+    }
+    return 0;
+}
+
 void hle_file_override_set(const char *guest_name, const char *host_path) {
-    if (!guest_name || g_nfovr >= MAX_FILE_OVERRIDES) return;
+    if (!guest_name) return;
     const char *name = guest_name;
     while (*name && *name != '/' && *name != '\\') name++;
     while (*name == '/' || *name == '\\') name++;
     if (!*name) name = guest_name;
+    for (int i = 0; i < g_nfovr; i++) {
+        if (!strcasecmp(name, g_fovr[i].guest)) {
+            g_fovr[i].hidden = !host_path;
+            if (host_path) snprintf(g_fovr[i].host, sizeof g_fovr[i].host, "%s", host_path);
+            else g_fovr[i].host[0] = 0;
+            return;
+        }
+    }
+    if (g_nfovr >= MAX_FILE_OVERRIDES) {
+        fprintf(stderr, "[mode] override table full, dropping %s\n", name);
+        return;
+    }
     snprintf(g_fovr[g_nfovr].guest, sizeof g_fovr[g_nfovr].guest, "%s", name);
     g_fovr[g_nfovr].hidden = !host_path;
     if (host_path) snprintf(g_fovr[g_nfovr].host, sizeof g_fovr[g_nfovr].host, "%s", host_path);
@@ -107,7 +135,7 @@ void hle_file_override_set(const char *guest_name, const char *host_path) {
     g_nfovr++;
 }
 
-static int file_override_lookup(const char *guest, char *out, size_t n) {
+int hle_file_override_lookup(const char *guest, char *out, size_t n) {
     if (!guest || !g_nfovr) return 0;
     const char *base = guest;
     for (const char *p = guest; *p; p++)
@@ -188,8 +216,25 @@ int hle_host_path_for_write(const char *guest, char *out, size_t n, int keep) {
 
 static int host_path_plain(const char *guest, char *out, size_t n);
 
+static int yr_icons;
+void hle_use_yr_icons(int enabled) { yr_icons = enabled; }
+static int standard_maps;
+static int compatible_map(const char *name) {
+    if (standard_maps==1) return 1;
+    /* YF and ZB49 have separate catalogs. Only 2Peaks has been
+     * confirmed missing from both at launch. Preserve all other maps. */
+    if (standard_maps==3) return !strcasecmp(name,"2peaks.map");
+    static const char *const legacy[] = {
+#include "ra2_standard_maps.inc"
+    };
+    for (size_t i=0;i<sizeof legacy/sizeof legacy[0];i++)
+        if (!strcasecmp(name,legacy[i])) return 1;
+    return 0;
+}
+void hle_use_standard_maps(int enabled) { standard_maps = enabled; }
+
 int hle_host_path(const char *guest, char *out, size_t n) {
-    int ovr = file_override_lookup(guest, out, n);
+    int ovr = hle_file_override_lookup(guest, out, n);
     if (ovr < 0) { if (out && n) out[0] = 0; return 0; }
     if (ovr > 0) return 1;
     int exists = host_path_plain(guest, out, n);
@@ -200,6 +245,22 @@ int hle_host_path(const char *guest, char *out, size_t n) {
     if (g_overlay && hle_overlay_of(out, ov, sizeof ov) == 1 && stat(ov, &st) == 0 && !S_ISDIR(st.st_mode)) {
         snprintf(out, n, "%s", ov);
         return 1;
+    }
+    /* Resolve missing stock scenarios only after player overrides. */
+    if (!exists && (standard_maps || yr_icons) && guest) {
+        const char *name = guest;
+        if (!strncasecmp(name, "C:\\", 3) || !strncasecmp(name, "C:/", 3)) name += 3;
+        size_t len = strlen(name);
+        if (len > 4 && len < 128 && !strpbrk(name, "/\\:") &&
+            ((standard_maps && !strcasecmp(name+len-4, ".map") && compatible_map(name)) ||
+             (yr_icons && !strcasecmp(name+len-4, ".shp")))) {
+            char path[160], resolved[1024];
+            snprintf(path, sizeof path, "%s/%s", !strcasecmp(name+len-4, ".shp") ? "YRIcons" : "YRStandard", name);
+            if (host_path_plain(path, resolved, sizeof resolved)) {
+                snprintf(out, n, "%s", resolved);
+                return 1;
+            }
+        }
     }
     return exists;
 }

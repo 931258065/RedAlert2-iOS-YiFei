@@ -503,6 +503,47 @@ def widescreen_ui_patches(target):
     return WIDESCREEN_UI_PATCHES[target]
 
 
+# Each YR sequence contains two frame/sound slots. Preserve the original
+# load for both valid slots, including alternate lifted entry points.
+INFANTRY_SEQUENCE_PATCH = {
+    0x00520E9A: """@replace:/* Infantry sequence stride is 36 bytes (00520E83..8C). Only two
+       frame/sound pairs fit after the 20-byte header. Never walk into
+       subsequent sequences when a mod supplies an invalid count. */
+    if ((uint32_t)ebx >= 2u) goto L_00520EF4;
+    SET_LO8(eax, MEM8(esi + 0xFC)); /* 0x00520E9A: mov al, byte ptr [esi + 0xfc] */""",
+}
+
+
+COOP_OWNER_PATCH = {
+    0x006F1FBC: """@replace:MEM32(esi + 0xEC) = 9; /* 0x006F1FBC: mov dword ptr [esi + 0xec], 9 */
+    /* Missing list on Rapa Nui: preserve defaults and take the zero-count
+       exit before saving ebp or accessing the count at +9C. */
+    if (!eax) goto L_006F2020;""",
+    0x004407C0: """@replace:/* The optional building type at +E54 can disappear during placement.
+       Take the native creation failure path before pushing the owner. */
+    if (!ecx) goto L_00440926;
+    PUSH32(esp, edx); /* 0x004407C0: push edx */""",
+    0x0065DBCA: """@replace:/* Do not spawn a paradrop plane for a team without a house.
+       Exit before incrementing the global creation counter. */
+    if (!MEM32(ebp + 0x21C)) goto L_0065DB9C;
+    MEM32(0xA8E7AC) = ebx; /* 0x0065DBCA: mov dword ptr [0xa8e7ac], ebx */""",
+    0x004140C3: """@replace:ecx = MEM32(edi + 0x21C); /* 0x004140C3: mov ecx, dword ptr [edi + 0x21c] */
+    /* A failed reinforcement may have no house. Preserve object cleanup. */
+    if (!ecx) goto L_00414121;""",
+    0x006F6CAD: """@replace:/* Reject ownerless aircraft before placement registers them with a house.
+       Use the native failure epilogue before pushing the two call arguments. */
+    if (MEM32(ecx) == 0x007E22A4u && !MEM32(ecx + 0x21C)) goto L_006F6F29;
+    PUSH32(esp, eax); /* 0x006F6CAD: push eax */""",
+    0x00553350: """@replace:/* A failed cooperative scenario lookup has no briefing string. */
+    if (!edx) goto L_005533C5;
+    ecx = edx + 0x48; /* 0x00553350: lea ecx, [edx + 0x48] */""",
+    0x005F58CF: """@replace:/* A cooperative map can leave aircraft without an owner after
+       slot 176. The slot 14 owner-index result here is discarded. */
+    if (MEM32(eax + 0x38) != 0x006F9DB0u || MEM32(edi + 0x21C) != 0)
+        RECOMP_ICALL(MEM32(eax + 0x38)); /* 0x005F58CF: call dword ptr [eax + 0x38] */""",
+}
+
+
 def apply_patches(body, patches):
     """Add each patch's C after the line that lifts its instruction."""
     for va, c in patches.items():
@@ -536,7 +577,8 @@ def targets():
         'gamemd': dict(exe=EXE, catalog=CATALOG, seeds=SEEDS, out=OUT, stats=STATS,
                        run_seeds=RUN_SEEDS, hooks=HOOKS, exe_name='gamemd.exe', ini_name='RA2MD.INI',
                        title="Yuri's Revenge", game_frame=0x00A8ED84, stamp=0x3BDF544E,
-                       patches=lambda code, cs: {**sidebar_rows_patches(code, cs), **HD_VOXEL_PATCHES,
+                       patches=lambda code, cs: {**sidebar_rows_patches(code, cs), **HD_VOXEL_PATCHES, **INFANTRY_SEQUENCE_PATCH, **COOP_OWNER_PATCH,
+                                                 0x0053C121: '@replace:#include "yr_swirl_row.inc"\n    fp_push(*(float*)&MEM32(ebp + (-0x4))); /* 0x0053C121: fld dword ptr [ebp - 4] */',
                                                  **modern_controls_patches('gamemd'), **queue_five_patches('gamemd'),
                                                  **clip_line_patches('gamemd'), **widescreen_ui_patches('gamemd')}),
         'game': dict(exe=os.path.join(_V2_ROOT, 'ra2-files', 'game.exe'),

@@ -133,6 +133,7 @@ typedef struct {
     int x, y, w, h;                      /* relative to the parent's client area; a top-level's to the screen */
     uint32_t dlgproc, msgresult, dlguser;
     uint32_t resid;                      /* the RT_DIALOG resource this dialog came from, or 0 */
+    uint32_t preview_due;
     int dlg_ended; uint32_t dlg_result;
     uint32_t extra[32];
     char text[512];
@@ -462,6 +463,11 @@ static void destroy(uint32_t h) {
     win_t *x = W(h);
     if (!x || x->destroying) return;
     x->destroying = 1;
+    /* The map picker returns to an existing skirmish dialog. */
+    if (x->resid == 0x6B)
+        for (int i=0; i<MAX_WIN; ++i)
+            if (g_win[i].used && g_win[i].resid == 0x102)
+                g_win[i].preview_due = hle_ticks_ms()+1200;
     uncover(x);
     for (int i = 0; i < MAX_WIN; i++)                    /* owned windows and children first */
         if (g_win[i].used && (g_win[i].parent == h || g_win[i].owner == h)) destroy(g_win[i].hwnd);
@@ -562,6 +568,10 @@ static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int
     if (!(lo || hi) || (WM_PAINT >= lo && WM_PAINT <= hi))
         for (int i = 0; i < MAX_WIN; i++) {
             win_t *x = &g_win[i];
+            if (x->used && x->preview_due && (int32_t)(hle_ticks_ms()-x->preview_due)>=0) {
+                x->preview_due = 0;
+                invalidate(x,0);
+            }
             if (x->used && x->inval && visible(x) && (!x->thread || x->thread == hle_thread_id()) && (!hwnd || hwnd == 0xFFFFFFFFu ? hwnd != 0xFFFFFFFFu : (x->hwnd == hwnd || is_descendant(x->hwnd, hwnd)))) {
                 memset(out, 0, sizeof *out);
                 out->hwnd = x->hwnd, out->message = WM_PAINT, out->time = hle_ticks_ms();
@@ -570,15 +580,23 @@ static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int
         }
     if (!(lo || hi) || (WM_TIMER >= lo && WM_TIMER <= hi)) {
         uint32_t now = hle_ticks_ms();
-        for (int i = 0; i < MAX_TIMERS; i++)
+        /* A slow frame can leave every score row due. Rotate delivery so
+         * the first animation cannot starve the remaining rows. */
+        static unsigned score_next;
+        win_t *active = W(g_active);
+        int scores = active && active->dlgproc == 0x005C9B10u;
+        for (int slot = 0; slot < MAX_TIMERS; slot++) {
+            int i = scores ? (score_next + slot) % MAX_TIMERS : slot;
             if (g_timer[i].used && (int32_t)(now - g_timer[i].due) >= 0 &&
                 (!hwnd || g_timer[i].hwnd == hwnd || is_descendant(g_timer[i].hwnd, hwnd))) {
                 memset(out, 0, sizeof *out);
                 out->hwnd = g_timer[i].hwnd, out->message = WM_TIMER, out->wParam = g_timer[i].id;
                 out->lParam = g_timer[i].proc, out->time = now;
+                if (remove && scores) score_next = (i + 1) % MAX_TIMERS;
                 if (remove) g_timer[i].due = now + g_timer[i].elapse;
                 return 1;
             }
+        }
     }
     return 0;
 }
@@ -1353,6 +1371,9 @@ static uint32_t sz_or_ord(uint32_t p, char *buf, size_t n, uint32_t *atom) {
 }
 
 static uint32_t create_dialog(uint32_t hinst, uint32_t tmpl, uint32_t parent, uint32_t proc, uint32_t param, int modal) {
+    /* YR MPScore.cpp. Measure separately from waiting for Continue. */
+    const int score_trace = proc == 0x005C9B10u && getenv("RA2_SCORE_TRACE");
+    uint32_t score_start = score_trace ? hle_ticks_ms() : 0;
     builtin_classes();
     int ex = MEM16(tmpl) == 1 && MEM16(tmpl + 2) == 0xFFFFu;
     uint32_t style, exstyle, p;
@@ -1433,14 +1454,19 @@ static uint32_t create_dialog(uint32_t hinst, uint32_t tmpl, uint32_t parent, ui
     uint32_t first = 0;
     for (int i = 0; i < MAX_WIN && !first; i++)
         if (g_win[i].used && g_win[i].parent == h && (g_win[i].style & WS_TABSTOP) && !(g_win[i].style & WS_DISABLED)) first = g_win[i].hwnd;
+    uint32_t score_init = score_trace ? hle_ticks_ms() : 0;
     if (hle_send(h, WM_INITDIALOG, first, param) && first && W(first)) set_focus(first);
 
+    uint32_t score_show = score_trace ? hle_ticks_ms() : 0;
     if ((d = W(h)) && ((style & WS_VISIBLE) || modal)) {
         d->style |= WS_VISIBLE;
         invalidate(d, 1);
         hle_send(h, WM_SHOWWINDOW, 1, 0);
         if (!(style & WS_CHILD)) g_active = h;
     }
+    if (score_trace)
+        fprintf(stderr, "[score] controls=%u create_ms=%u init_ms=%u show_ms=%u\n",
+                (unsigned)count, score_init-score_start, score_show-score_init, hle_ticks_ms()-score_show);
     return h;
 }
 
@@ -1453,11 +1479,20 @@ static uint32_t dialog_template(uint32_t hinst, uint32_t name) {
 /* The host may want to know which dialog resource a window came from. */
 void (*hle_dialog_hook)(uint32_t hwnd, uint32_t resource_id);
 
+static void preview_refresh(uint32_t h, uint32_t id) {
+    if (!h || (id!=0x102 && id!=0x6B)) return;
+    /* 00596ACD draws the preview from the parent after the control
+     * has finished sliding in. A child WM_PAINT alone leaves it black. */
+    win_t *dialog = W(h);
+    if (dialog) dialog->preview_due = hle_ticks_ms()+1200;
+}
+
 static void u_CreateDialogParamA(void) {                 /* (hinst, name, parent, proc, param) */
     uint32_t t = dialog_template(A32(0), A32(1));
     if (!t) { fprintf(stderr, "[user32] CreateDialogParamA: no dialog %u\n", A32(1)); RET(0, 5); }
     uint32_t h = create_dialog(A32(0), t, A32(2), A32(3), A32(4), 0);
     if (h && W(h)) W(h)->resid = A32(1);
+    preview_refresh(h,A32(1));
     if (h && hle_dialog_hook) hle_dialog_hook(h, A32(1));
     RET(h, 5);
 }
@@ -1465,6 +1500,7 @@ static void u_CreateDialogIndirectParamA(void) {
     uint32_t id = hle_dialog_resource_id(A32(1));
     uint32_t h = create_dialog(A32(0), A32(1), A32(2), A32(3), A32(4), 0);
     if (h && id && W(h)) W(h)->resid = id;
+    preview_refresh(h,id);
     if (h && id && hle_dialog_hook) hle_dialog_hook(h, id);
     RET(h, 5);
 }
@@ -1972,15 +2008,27 @@ static void u_GetDesktopWindow(void) { RET(0x0000FFF0u, 0); }
 /* timers */
 static void u_SetTimer(void) {                           /* (h, id, elapse, proc) */
     uint32_t h = A32(0), id = A32(1);
+    uint32_t interval = A32(2) ? A32(2) : 1;
+    win_t *control = W(h);
+    win_t *parent = control ? W(control->parent) : NULL;
+    if (control && (control->dlgproc == 0x005C9B10u ||
+                    (parent && parent->dlgproc == 0x005C9B10u))) {
+        if (getenv("RA2_SCORE_TRACE"))
+            fprintf(stderr, "[score-timer] control=%x id=%u interval=%u proc=%x\n",
+                    control->id,id,interval,A32(3));
+        /* Scoreboard child animation timers (0060A9FD). */
+        if (parent && parent->dlgproc == 0x005C9B10u && !id && !A32(3) && interval > 1)
+            interval = 1;
+    }
     for (int i = 0; i < MAX_TIMERS; i++)
         if (g_timer[i].used && g_timer[i].hwnd == h && h && g_timer[i].id == id) {
-            g_timer[i].elapse = A32(2) ? A32(2) : 1, g_timer[i].due = hle_ticks_ms() + g_timer[i].elapse, g_timer[i].proc = A32(3);
+            g_timer[i].elapse = interval, g_timer[i].due = hle_ticks_ms() + g_timer[i].elapse, g_timer[i].proc = A32(3);
             RET(id, 4);
         }
     for (int i = 0; i < MAX_TIMERS; i++)
         if (!g_timer[i].used) {
             g_timer[i].used = 1, g_timer[i].hwnd = h, g_timer[i].id = h ? id : 0x100u + (uint32_t)i;
-            g_timer[i].elapse = A32(2) ? A32(2) : 1, g_timer[i].due = hle_ticks_ms() + g_timer[i].elapse, g_timer[i].proc = A32(3);
+            g_timer[i].elapse = interval, g_timer[i].due = hle_ticks_ms() + g_timer[i].elapse, g_timer[i].proc = A32(3);
             RET(g_timer[i].id, 4);
         }
     RET(0, 4);
@@ -2461,3 +2509,24 @@ const win32hle_shim win32hle_user32[] = {
     { "DrawTextA", u_DrawTextA }, { "wsprintfA", u_wsprintfA }, { "wvsprintfA", u_wvsprintfA },
     { 0, 0 }
 };
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_SIMULATOR
+/* Exercise the game's own map selection handler on the simulator. */
+void hj_picker_probe(int ctrl, int index) {
+    for (int i=0;i<MAX_WIN;i++) {
+        win_t *x=&g_win[i];
+        if (!x->used || !x->parent || !x->nitems) continue;
+        win_t *d=W(x->parent);
+        if (!d || d->resid!=0x6B || (ctrl && x->id!=(uint32_t)ctrl)) continue;
+        fprintf(stderr,"[picker] id=%u x=%d count=%d current=%d requested=%d\n",
+                x->id,x->x,x->nitems,x->cursel,index);
+        if (!ctrl || index<0 || index>=x->nitems) continue;
+        hle_post_message(x->hwnd,0x186u,(uint32_t)index,0);
+        hle_post_message(d->hwnd,WM_COMMAND,x->id|(1u<<16),x->hwnd);
+        return;
+    }
+}
+#endif
+#endif

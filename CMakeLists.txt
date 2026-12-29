@@ -43,6 +43,7 @@ else()
   set(INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/ios/Info-yr.plist")
   set(TARGET_ASSETS
     "ra2.mix"
+    "conquer.mix"
     "language.mix"
     "ra2md.mix"
     "langmd.mix"
@@ -53,19 +54,102 @@ else()
     "ares.mix"
     "audiomd.mix"
     "mapsmd03.mix"
+    "mapsmd03_ra2.mix"
     "multimd.mix"
     "movmd03.mix"
     "ra2md.csf"
+    "game.fnt"
+    "cameo.mix"
+    "cameomd.mix"
+    "cameo.pal"
     "ra2.csf"
     "test1.yrm"
     "2peaks.yrm"
     "4SA.yrm"
+    "4SA-Land.yrm"
     "mode_YR.mix"
     "mode_RA2.mix"
     "mode_GH.mix"
     "mode_DDLYGH.mix"
     "mode_TR.mix"
     "mode_ZDYT.mix"
+    "mode_MO.mix"
+    "mode_TECH40.mix"
+    "mode_TECH27.mix"
+    "tech40_Expandmd01.mix"
+    "tech40_Expandmd02.mix"
+    "tech40_Expandmd03.mix"
+    "tech40_Expandmd04.mix"
+    "tech40_Expandmd96.mix"
+    "tech40_Expandmd97.mix"
+    "tech40_Expandmd98.mix"
+    "tech40_Ecachemd01.mix"
+    "tech40_Ecachemd02.mix"
+    "tech40_Ecachemd03.mix"
+    "tech40_Ecachemd04.mix"
+    "tech40_Ecachemd10.mix"
+    "tech40_Ecachemd99.mix"
+    "tech40_language.mix"
+    "tech40_langmd.mix"
+    "tech40_ra2md.csf"
+    "tech27_Ecache01.mix"
+    "tech27_Ecache02.mix"
+    "tech27_Ecache03.mix"
+    "tech27_Ecache04.mix"
+    "tech27_Expand99.mix"
+    "tech27_language.mix"
+    "tech27_ra2md.csf"
+    "yf_base.mix"
+    "yf_extra.mix"
+    "yf_multimd.mix"
+    "yf_langmd.mix"
+    "yf_language.mix"
+    "yf_ares.mix"
+    "yf_ra2md.csf"
+    "yf_mapsmd03.mix"
+    "mode_ZB49.mix"
+    "zb_ra2md.csf"
+    "zb_Expandmd01_plain.mix"
+    "zb_mapsmd03_plain.mix"
+    "zb_Expandmd99_plain.mix"
+    "zb_ra2md_plain.mix"
+    "zb49_china_flag_43x21.pcx"
+    "zb_Expandmd01.mix"
+    "zb_Expandmd02.mix"
+    "zb_Expandmd03.mix"
+    "zb_Expandmd98.mix"
+    "zb_Expandmd99.mix"
+    "zb_Ecachemd01.mix"
+    "zb_Ecachemd02.mix"
+    "zb_Ecachemd03.mix"
+    "zb_Ecachemd04.mix"
+    "zb_Ecachemd05.mix"
+    "zb_Ecachemd06.mix"
+    "zb_Ecachemd07.mix"
+    "zb_multimd.mix"
+    "zb_langmd.mix"
+    "zb_language.mix"
+    "zb_ra2md.mix"
+    "zb_mapsmd03.mix"
+    "stock_mapsmd03.mix"
+    "mo94.mix"
+    "mo95.mix"
+    "mo96.mix"
+    "mo97.mix"
+    "mo98.mix"
+    "mo99.mix"
+    "mo_ra2md.csf"
+    "mo_base_ra2md.mix"
+    "mo_base_ra2.mix"
+    "mo_language.mix"
+    "mo_langmd.mix"
+    "MPBattleMO.ini"
+    "MPCoopMO.ini"
+    "MPFreeForAllMO.ini"
+    "MPUnholyMO.ini"
+    "MISSIONSMD.PKT"
+    "yr_playable.pkt"
+    "legacy_playable.pkt"
     "mode_main_YR.mix"
     "mode_main_RA2.mix"
     "thememd.mix"
@@ -162,6 +246,37 @@ function(add_game_asset target_name asset_name)
       break()
     endif()
   endforeach()
+  if(found_asset AND asset_lower STREQUAL "mode_mo.mix")
+    set(mo_tool "${CMAKE_CURRENT_SOURCE_DIR}/tools/mo_sidebar.py")
+    set(mo_out "${CMAKE_CURRENT_BINARY_DIR}/mode_MO.mix")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${mo_tool}" "${found_asset}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/zb49_art.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_china_side.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_zb49_display.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/mo_ra2md.csf"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/cameo.pal")
+    execute_process(COMMAND python3 "${mo_tool}" "${found_asset}" "${mo_out}"
+                    RESULT_VARIABLE mo_result)
+    if(NOT mo_result EQUAL 0)
+      message(FATAL_ERROR "Could not prepare MO sidebar")
+    endif()
+    set(found_asset "${mo_out}")
+  endif()
+  if(found_asset AND asset_lower STREQUAL "mode_zb49.mix")
+    set(zb_tool "${CMAKE_CURRENT_SOURCE_DIR}/tools/zb49_art.py")
+    set(zb_out "${CMAKE_CURRENT_BINARY_DIR}/mode_ZB49.mix")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${zb_tool}" "${found_asset}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_china_side.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_zb49_display.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/zb_ra2md.csf"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/cameo.pal")
+    execute_process(COMMAND python3 "${zb_tool}" "${found_asset}" "${zb_out}"
+                    RESULT_VARIABLE zb_result)
+    if(NOT zb_result EQUAL 0)
+      message(FATAL_ERROR "Could not prepare 4.9 sidebar art")
+    endif()
+    set(found_asset "${zb_out}")
+  endif()
   if(found_asset)
     target_sources(${target_name} PRIVATE "${found_asset}")
     set_source_files_properties("${found_asset}" PROPERTIES
@@ -175,6 +290,65 @@ endfunction()
 foreach(asset IN LISTS TARGET_ASSETS)
   add_game_asset(${TARGET_NAME} "${asset}")
 endforeach()
+
+# Keep the custom catalog separate from wildcard .pkt discovery.
+if("yf_langmd.mix" IN_LIST TARGET_ASSETS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/yf_langmd.mix" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/zb_langmd.mix")
+  set(FS_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/tools/fs_catalog.py")
+  set(FS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files")
+  set(FS_CATALOG "${CMAKE_CURRENT_BINARY_DIR}/fs_playable.dat")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${FS_TOOL}" "${FS_ROOT}/yf_langmd.mix" "${FS_ROOT}/zb_langmd.mix")
+  execute_process(COMMAND python3 "${FS_TOOL}" "${FS_ROOT}" "${FS_CATALOG}"
+                  RESULT_VARIABLE FS_RESULT)
+  if(NOT FS_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to prepare custom skirmish catalog")
+  endif()
+  target_sources(${TARGET_NAME} PRIVATE "${FS_CATALOG}")
+  set_source_files_properties("${FS_CATALOG}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+endif()
+
+# Keep the MO compatibility catalog out of wildcard searches for .pkt files.
+if("yr_playable.pkt" IN_LIST TARGET_ASSETS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/yr_playable.pkt")
+  set(MO_CATALOG_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/tools/mo_catalog.py")
+  set(MO_CATALOG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/yr_playable.pkt")
+  set(MO_CATALOG "${CMAKE_CURRENT_BINARY_DIR}/mo_playable.dat")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MO_CATALOG_TOOL}" "${MO_CATALOG_SOURCE}")
+  execute_process(COMMAND python3 "${MO_CATALOG_TOOL}" "${MO_CATALOG_SOURCE}" "${MO_CATALOG}"
+                  RESULT_VARIABLE MO_CATALOG_RESULT)
+  if(NOT MO_CATALOG_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to prepare MO skirmish catalog")
+  endif()
+  target_sources(${TARGET_NAME} PRIVATE "${MO_CATALOG}")
+  set_source_files_properties("${MO_CATALOG}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+endif()
+
+# Isolate original YR sidebar art from mod-specific cameos.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/mode_YR.mix" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/cameo.mix" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/cameomd.mix")
+  set(YR_ICON_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_yr_icons.py")
+  set(YR_ICON_DIR "${CMAKE_CURRENT_BINARY_DIR}/YRIcons")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${YR_ICON_TOOL}" "ra2-files/mode_YR.mix" "ra2-files/cameo.mix" "ra2-files/cameomd.mix")
+  execute_process(COMMAND python3 "${YR_ICON_TOOL}" "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files" "${YR_ICON_DIR}"
+                  RESULT_VARIABLE YR_ICON_RESULT)
+  if(NOT YR_ICON_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to prepare YR sidebar icons")
+  endif()
+  file(GLOB YR_ICONS "${YR_ICON_DIR}/*.shp")
+  target_sources(${TARGET_NAME} PRIVATE ${YR_ICONS})
+  set_source_files_properties(${YR_ICONS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/YRIcons)
+
+endif()
+
+# Keep loose scenarios out of other versions' root map enumeration.
+# Cooperative entries are in the YR catalog too. Keep both sets behind
+# compatible_map so legacy and custom catalogs retain their own scenarios.
+file(GLOB YR_STANDARD_MAPS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/Maps/Standard/*.map"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/Maps/Cooperative/*.map")
+target_sources(${TARGET_NAME} PRIVATE ${YR_STANDARD_MAPS})
+set_source_files_properties(${YR_STANDARD_MAPS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/YRStandard)
 
 # Skirmish map packs (.mmx for RA2, .yro and .mmx for YR)
 file(GLOB RA2_MAPS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/*.mmx")

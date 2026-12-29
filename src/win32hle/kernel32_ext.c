@@ -408,7 +408,7 @@ typedef struct { char name[260]; int base; } found_t;
 typedef struct {
     DIR *d, *base;
     char dir[1024], base_dir[1024], mask[260];
-    int dots;
+    int dots, game_root;
     found_t *names;
     int n, at;
 } hfind;
@@ -444,12 +444,12 @@ static int wild(const char *m, const char *s) {
 
 /* WIN32_FIND_DATAA: attrs, 3 FILETIMEs, size high/low, 2 reserved,
  * cFileName[260], cAlternateFileName[14]: 320 bytes. */
-static void fill_find(uint32_t o, const char *dir, const char *name) {
+static void fill_find(uint32_t o, const char *dir, const char *name, const char *redirect) {
     char full[1300];
     struct stat st;
     snprintf(full, sizeof full, "%s/%s", dir, name);
     memset(hle_ptr(o), 0, 320);
-    if (stat(full, &st) == 0) {
+    if (stat(redirect ? redirect : full, &st) == 0) {
         MEM32(o) = attrs_of(&st);
         put_ft(o + 4, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
         put_ft(o + 12, unix_to_ft(st.st_atim.tv_sec, st.st_atim.tv_nsec));
@@ -475,10 +475,16 @@ static void list_dir(hfind *f, DIR *d, int base) {
     }
 }
 static int find_next(hfind *f, uint32_t out) {
-    if (f->at >= f->n) return 0;
-    found_t *e = &f->names[f->at++];
-    fill_find(out, e->base ? f->base_dir : f->dir, e->name);
-    return 1;
+    /* Keep the guest name, but report the same MIX size as CreateFile. */
+    while (f->at < f->n) {
+        found_t *e = &f->names[f->at++];
+        char path[1024];
+        int state = f->game_root ? hle_file_override_lookup(e->name, path, sizeof path) : 0;
+        if (state < 0) continue;
+        fill_find(out, e->base ? f->base_dir : f->dir, e->name, state ? path : NULL);
+        return 1;
+    }
+    return 0;
 }
 
 static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
@@ -499,6 +505,7 @@ static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
         snprintf(f->dir, sizeof f->dir, "%s", overlay_dir);
     }
     snprintf(f->mask, sizeof f->mask, "%s", sl);
+    f->game_root = !strcmp(gdir, ".") || !strcmp(gdir, ".\\") || !strcmp(gdir, "./");
     f->dots = strchr(f->mask, '*') || strchr(f->mask, '?');
     /* no wildcard: the one name, found without case */
     if (!f->dots) {
@@ -507,7 +514,11 @@ static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
         if (hle_host_path(pat, one, sizeof one) && stat(one, &st) == 0) {
             char *b = strrchr(one, '/');                 /* the overlay's or the game's, wherever it is */
             if (b) *b = 0;
-            fill_find(A32(1), b ? (one[0] ? one : "/") : ".", b ? b + 1 : one);
+            char redirected[1024];
+            if (hle_file_override_lookup(pat, redirected, sizeof redirected) > 0)
+                fill_find(A32(1), ".", sl, redirected);
+            else
+                fill_find(A32(1), b ? (one[0] ? one : "/") : ".", b ? b + 1 : one, NULL);
             uint32_t h = hle_handle_alloc(HLE_H_FIND, f);
             RET(h ? h : INVALID_HANDLE, 2);
         }
@@ -519,8 +530,19 @@ static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
     f->d = opendir(f->dir);
     list_dir(f, f->d, 0);
     list_dir(f, f->base, 1);
+    /* Virtually overridden files (e.g. per-mode MIX aliases) are not on disk
+     * under their logical names; expose them to directory scans too. */
+    if (f->game_root) {
+        const char *g = NULL, *h = NULL;
+        for (int i = 0; hle_file_override_enum(i, &g, &h); i++) {
+            if (!wild(f->mask, g) || listed(f, g)) continue;
+            if (f->n % 64 == 0) f->names = (found_t *)realloc(f->names, sizeof *f->names * (size_t)(f->n + 64));
+            snprintf(f->names[f->n].name, sizeof f->names[0].name, "%s", g);
+            f->names[f->n++].base = 0;
+        }
+    }
     if (f->n) qsort(f->names, (size_t)f->n, sizeof *f->names, by_name);
-    if (!f->d || !find_next(f, A32(1))) {
+    if (!find_next(f, A32(1))) {
         find_closer(f);
         if (hle_filetrace()) fprintf(stderr, "[file] FindFirstFileA \"%s\": not found\n", pat);
         hle_set_last_error(ERROR_FILE_NOT_FOUND);
