@@ -232,6 +232,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/ios/Assets.xcassets")
   )
 endif()
 
+option(YIFEI_EXTERNAL_FILES "Read local game files from Documents/GameFiles instead of bundling data" OFF)
+if(NOT YIFEI_EXTERNAL_FILES)
 # Asset injection into App Bundle (always resolve exact disk casing)
 file(GLOB GAME_FILES_ON_DISK CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ra2-files/*")
 
@@ -392,6 +394,8 @@ foreach(dir_name IN LISTS COMMON_ASSET_DIRS)
     )
   endif()
 endforeach()
+
+endif() # NOT YIFEI_EXTERNAL_FILES
 
 # Include directories
 target_include_directories(${TARGET_NAME} PRIVATE

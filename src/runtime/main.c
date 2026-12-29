@@ -603,7 +603,7 @@ int main(int argc, char **argv) {
     /* On iOS/iPadOS:
      * 1. Prefer self-contained App Bundle resource directory (V2 all-in-one).
      *    Documents directory is set as overlay for saves, user INI overrides, and custom maps.
-     * 2. Fallback to Documents directory directly if bundle has no exe. */
+     * 2. Check Documents/GameFiles, then the legacy Documents root. */
     const char *home = getenv("HOME");
     static char ios_game_dir[PATH_MAX];
     static char ios_bundle_dir[PATH_MAX];
@@ -633,9 +633,15 @@ int main(int argc, char **argv) {
         }
         if (strcmp(game, "game") == 0) {
             char doc_exe[PATH_MAX];
-            snprintf(doc_exe, sizeof doc_exe, "%s/" RA2_EXE_NAME, ios_game_dir);
-            if (access(doc_exe, F_OK) == 0) {
-                game = ios_game_dir;
+            static char imported[PATH_MAX];
+            snprintf(imported, sizeof imported, "%s/GameFiles", ios_game_dir);
+            snprintf(doc_exe, sizeof doc_exe, "%s/" RA2_EXE_NAME, imported);
+            if (access(doc_exe, R_OK) == 0) {
+                game = imported;
+                hle_set_overlay(imported, ios_game_dir);
+            } else {
+                snprintf(doc_exe, sizeof doc_exe, "%s/" RA2_EXE_NAME, ios_game_dir);
+                if (access(doc_exe, R_OK) == 0) game = ios_game_dir;
             }
         }
     }

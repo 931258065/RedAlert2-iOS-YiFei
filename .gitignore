@@ -42,3 +42,7 @@ recomp/gen_yr/
 *.xcarchive/
 *.app/
 tools/assets/*.pcx
+/Importer/out/
+
+/recomp/gen_yr
+/recomp/gen_game
